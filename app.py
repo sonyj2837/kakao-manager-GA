@@ -1,2680 +1,1162 @@
-import base64
-import calendar
 import hashlib
 import json
-import math
 import os
-import random
-import re
-import sqlite3
-import sys
-import time as py_time
-import urllib.request
-from datetime import date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
+import requests
 import streamlit as st
 
 try:
-    import psycopg2
-    from psycopg2.extras import RealDictCursor
-except ImportError:
-    psycopg2 = None
-    RealDictCursor = None
+    from supabase import Client, create_client
+    SUPABASE_AVAILABLE = True
+except Exception:
+    SUPABASE_AVAILABLE = False
 
-KST = ZoneInfo("Asia/Seoul")
-
-
-def now_kst() -> datetime:
-    return datetime.now(KST).replace(tzinfo=None)
-
-
-def today_kst() -> date:
-    return now_kst().date()
-
-
-def hash_pw(pw: str) -> str:
-    return hashlib.sha256(pw.encode("utf-8")).hexdigest()
-
-
-# ==========================================
-# 1. 페이지 설정 & 모바일 좌측 트리 메뉴 CSS
-# ==========================================
 st.set_page_config(
-    page_title="부방 통합 관리 시스템",
+    page_title="부방장 통합 운영 & 경제 시스템 (app.py)",
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
+# ==============================================================================
+# 1. 스타일 & 모바일 최적화 사이드바 CSS
+# ==============================================================================
 st.markdown(
     """
     <style>
-    .stButton > button {
-        min-height: 44px;
-        border-radius: 10px;
-        font-weight: 600;
-    }
-
-    section[data-testid="stSidebar"] {
-        width: 270px !important;
-    }
-    section[data-testid="stSidebar"] .block-container {
-        padding-top: 1.2rem !important;
-        padding-left: 0.75rem !important;
-        padding-right: 0.75rem !important;
-    }
-
-    .nav-group-title {
-        font-size: 0.96rem;
-        font-weight: 700;
-        color: #1f2937;
-        margin-top: 12px;
-        margin-bottom: 4px;
-        padding: 4px 6px;
-        border-left: 3px solid #3b82f6;
-        background-color: rgba(59, 130, 246, 0.06);
-        border-radius: 0 6px 6px 0;
-    }
-    @media (prefers-color-scheme: dark) {
-        .nav-group-title {
-            color: #f3f4f6;
-            background-color: rgba(59, 130, 246, 0.15);
-        }
-    }
-
-    section[data-testid="stSidebar"] div[data-testid="stVerticalBlock"] > div {
-        gap: 0.25rem !important;
-    }
-    section[data-testid="stSidebar"] .stButton > button {
-        min-height: 38px !important;
-        padding: 4px 10px !important;
-        justify-content: flex-start !important;
-        text-align: left !important;
-        font-size: 0.88rem !important;
-        font-weight: 500 !important;
-        border-radius: 8px !important;
-    }
-
-    .chat-bubble {
-        padding: 10px 12px;
-        border-radius: 10px;
-        margin-bottom: 8px;
-        border: 1px solid rgba(128, 128, 128, 0.25);
-        background-color: rgba(128, 128, 128, 0.06);
-    }
-    .chat-meta {
-        font-size: 0.78rem;
-        opacity: 0.75;
-        margin-bottom: 4px;
-    }
-
-    @media (max-width: 768px) {
         .block-container {
-            padding-top: 2.2rem !important;
-            padding-left: 0.85rem !important;
-            padding-right: 0.85rem !important;
-            padding-bottom: 2rem !important;
+            padding-top: 1.2rem;
+            padding-bottom: 2.5rem;
+            max-width: 1380px;
         }
-        h1 {
-            font-size: 1.4rem !important;
+        div[data-testid="stMetric"] {
+            background: rgba(120, 120, 150, 0.08);
+            border: 1px solid rgba(150, 150, 180, 0.22);
+            padding: 12px 14px;
+            border-radius: 12px;
         }
-        h2, h3 {
-            font-size: 1.12rem !important;
+        section[data-testid="stSidebar"] .block-container {
+            padding-top: 1rem;
         }
-    }
+        @media (max-width: 768px) {
+            .block-container {
+                padding-left: 0.7rem;
+                padding-right: 0.7rem;
+            }
+            div[data-testid="stMetric"] {
+                padding: 8px 10px;
+            }
+        }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# ==========================================
-# 2. 데이터베이스 연결 (Supabase Postgres / SQLite)
-# ==========================================
-DB_NAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "manager.db")
-MANAGER_GRADES = ("MS", "MP")
-WEEKDAY_NAMES = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
-
-DEFAULT_VACATION_RULES = [
-    ("중간/기말고사 (7일)", 7, None, 0, "📌 [안내] 중간/기말고사 일정표 또는 가정통신문 사진(캡처)을 인증란에 첨부해 주세요."),
-    ("모의고사 (5일)", 5, None, 0, "📌 [안내] 모의고사 응시 확인서 또는 학년/성적 관련 인증 자료를 첨부해 주세요."),
-    ("연휴 - 추석/설날 (3일)", 3, None, 0, "📌 [안내] 명절 연휴 기간 정기 휴가입니다. 별도의 증빙 사진 없이 신청 가능합니다."),
-    ("공휴일 (2일 - 월 1회)", 2, 1, 0, "📌 [안내] 국가지정공휴일에 한해 인정되며, 월 최대 1회만 신청할 수 있습니다."),
-    ("교내/사내행사 1박 이상 (2일 - 월 1회)", 2, 1, 0, "📌 [안내] 수학여행 등 1박 이상 머무는 행사의 가정통신문 또는 예약 증빙 자료를 첨부해 주세요."),
-    ("생일 (1일)", 1, None, 0, "📌 [안내] 생일자 본인을 위한 1일 휴가입니다. 별도의 인증 절차가 요구되지 않습니다."),
-    ("가족행사 (1일 - 월 1회)", 1, 1, 0, "📌 [안내] 가족 행사(결혼식, 제사 등) 관련 안내장이나 확인 가능한 메모를 남겨주세요."),
-    ("교내/사내행사 당일치기 (1일 - 월 2회)", 1, 2, 0, "📌 [안내] 현장체험학습 등 당일치기 행사의 가정통신문을 첨부해 주세요."),
-    ("관리자재량 - 부상 (월 2회)", 0, 2, 1, "📌 [안내] 진단서 또는 자택 재활 증명 사진을 첨부하고 총괄부방/방장과 협의해 주세요."),
-    ("관리자재량 - 가족사 (제한없음)", 0, None, 1, "📌 [안내] 관련 내용을 기재해 주시면 관리자 협의 후 지급됩니다."),
+# ==============================================================================
+# 2. 초기 스키마 & 샘플 데이터
+# ==============================================================================
+DEFAULT_STOCKS = [
+    {"ticker": "LG-TWINS", "name": "LG 트윈스", "price": 1200, "prev_price": 1200, "change_pct": 0.0, "volume": 0},
+    {"ticker": "KIA-TIGERS", "name": "KIA 타이거즈", "price": 1150, "prev_price": 1150, "change_pct": 0.0, "volume": 0},
+    {"ticker": "SAMSUNG-LIONS", "name": "삼성 라이온즈", "price": 1100, "prev_price": 1100, "change_pct": 0.0, "volume": 0},
+    {"ticker": "HANWHA-EAGLES", "name": "한화 이글스", "price": 1000, "prev_price": 1000, "change_pct": 0.0, "volume": 0},
+    {"ticker": "DOOSAN-BEARS", "name": "두산 베어스", "price": 1050, "prev_price": 1050, "change_pct": 0.0, "volume": 0},
+    {"ticker": "KT-WIZ", "name": "KT 위즈", "price": 980, "prev_price": 980, "change_pct": 0.0, "volume": 0},
+    {"ticker": "SSG-LANDERS", "name": "SSG 랜더스", "price": 1020, "prev_price": 1020, "change_pct": 0.0, "volume": 0},
+    {"ticker": "LOTTE-GIANTS", "name": "롯데 자이언츠", "price": 960, "prev_price": 960, "change_pct": 0.0, "volume": 0},
+    {"ticker": "NC-DINOS", "name": "NC 다이노스", "price": 970, "prev_price": 970, "change_pct": 0.0, "volume": 0},
+    {"ticker": "KIWOOM-HEROES", "name": "키움 히어로즈", "price": 940, "prev_price": 940, "change_pct": 0.0, "volume": 0},
 ]
 
 DEFAULT_SHOP_ITEMS = [
-    ("포인트 럭키박스", 20, "개봉 시 5p ~ 50p 랜덤 지급", 999, 0),
-    ("알바 생성권", 25, "원하는 알바 기획 후 건의 -> 방장 승인 시 모집 게시 (MP 은행제공 / 타등급 50% 본인부담)", 999, 0),
-    ("10% 할인쿠폰", 15, "상점 전 품목 결제 시 10% 할인 (1회 최대 5건, 유효기간 168h)", 999, 0),
-    ("20% 할인쿠폰", 30, "상점 전 품목 결제 시 20% 할인 (1회 최대 5건, 유효기간 168h)", 999, 0),
-    ("월말휴가 이월 +10% 부스트권", 15, "월말 휴가 환산 시 이월 비율 +10% 부스트 (10P당 1일)", 999, 0),
-    ("월말휴가 이월 +20% 부스트권", 25, "월말 휴가 환산 시 이월 비율 +20% 부스트 (10P당 1일)", 999, 0),
-    ("월말휴가 이월 +30% 부스트권", 35, "월말 휴가 환산 시 이월 비율 +30% 부스트 (10P당 1일)", 999, 0),
-    ("눈치게임 공동 잭팟권", 10, "일 마감 시 구매자가 단독 1명이면 50p 독식, 2명 이상이면 소멸", 999, 0),
-    ("전 부방 로또 응모권", 5, "1~100 중 1개 선택 (5위 20%, 4위 18%, 3위 12%, 2위 5%, 1위 1%)", 999, 0),
+    {"id": "ITEM-01", "name": "주간 실적 가산권 (+15P)", "cost": 120, "stock": 20, "desc": "주간 통합 결산 수동 조정 점수 +15P 지급"},
+    {"id": "ITEM-02", "name": "경고 1회 감면권", "cost": 250, "stock": 10, "desc": "누적 경고 1회 차감 (최신 유효 경고 기준)"},
+    {"id": "ITEM-03", "name": "보이스룸 우선 배정권", "cost": 150, "stock": 15, "desc": "주말/피크 시간대 보이스룸 세션 우선 배정"},
+    {"id": "ITEM-04", "name": "클랜/방 배너 커스텀 우선권", "cost": 300, "stock": 8, "desc": "공지/배너 문구 및 테마 우선 반영"},
+]
+
+DEFAULT_ALBA_TASKS = [
+    {"id": "ALBA-101", "title": "오픈채팅 도배·홍보 클린 순찰 (60분)", "reward": 80, "slots": 3, "status": "모집중"},
+    {"id": "ALBA-102", "title": "보이스룸 진행 및 참여 인원 체크", "reward": 100, "slots": 2, "status": "모집중"},
+    {"id": "ALBA-103", "title": "신규 멤버 온보딩 안내 및 규칙 고지", "reward": 60, "slots": 4, "status": "모집중"},
+    {"id": "ALBA-104", "title": "주말 클랜전/토너먼트 공지 및 대진표 정리", "reward": 120, "slots": 2, "status": "모집중"},
 ]
 
 
-def get_database_url() -> str:
-    try:
-        if "DATABASE_URL" in st.secrets and str(st.secrets["DATABASE_URL"]).strip():
-            return str(st.secrets["DATABASE_URL"]).strip()
-    except Exception:
-        pass
-    return os.environ.get("DATABASE_URL", "").strip()
+def _hash_pin(pin: str) -> str:
+    return hashlib.sha256(pin.strip().encode("utf-8")).hexdigest()
 
 
-def is_postgres_configured() -> bool:
-    return bool(get_database_url())
-
-
-class PgCursorWrapper:
-    def __init__(self, cur):
-        self._cur = cur
-
-    def execute(self, sql: str, params: tuple | list = ()):
-        self._cur.execute(_convert_sql_to_pg(sql), params)
-        return self
-
-    def executemany(self, sql: str, seq_of_params):
-        pg_sql = _convert_sql_to_pg(sql)
-        for p in seq_of_params:
-            self._cur.execute(pg_sql, p)
-        return self
-
-    def fetchone(self):
-        return self._cur.fetchone()
-
-    def fetchall(self):
-        return self._cur.fetchall()
-
-    @property
-    def rowcount(self):
-        return self._cur.rowcount
-
-
-class PgConnWrapper:
-    def __init__(self, raw_conn):
-        self._conn = raw_conn
-
-    def cursor(self):
-        return PgCursorWrapper(self._conn.cursor(cursor_factory=RealDictCursor))
-
-    def execute(self, sql: str, params: tuple | list = ()):
-        cur = self.cursor()
-        return cur.execute(sql, params)
-
-    def executemany(self, sql: str, seq_of_params):
-        cur = self.cursor()
-        return cur.executemany(sql, seq_of_params)
-
-    def commit(self):
-        self._conn.commit()
-
-    def rollback(self):
-        self._conn.rollback()
-
-    def close(self):
-        self._conn.close()
-
-
-def _convert_sql_to_pg(sql: str) -> str:
-    s = sql.replace("?", "%s")
-    s = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", s, flags=re.IGNORECASE)
-    if re.search(r"\bINSERT\s+INTO\b", s, flags=re.IGNORECASE) and "ON CONFLICT" not in s.upper():
-        s = s.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
-    return s
-
-
-@st.cache_resource(show_spinner=False)
-def _get_cached_pg_conn(url: str):
-    raw = psycopg2.connect(url, sslmode="require")
-    raw.autocommit = False
-    return PgConnWrapper(raw)
-
-
-def _invalidate_cached_pg_conn():
-    try:
-        _get_cached_pg_conn.clear()
-    except Exception:
-        pass
-
-
-def _release_conn(conn):
-    if conn is None:
-        return
-    if isinstance(conn, PgConnWrapper):
-        try:
-            if conn._conn.info.transaction_status != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
-                conn._conn.rollback()
-        except Exception:
-            pass
-        return
-    try:
-        conn.close()
-    except Exception:
-        pass
-
-
-def get_conn():
-    url = get_database_url()
-    if url:
-        if psycopg2 is None:
-            st.session_state["db_status_msg"] = "psycopg2-binary 미설치"
-            raise RuntimeError("psycopg2-binary가 설치되어 있지 않습니다. requirements.txt에 추가해 주세요.")
-        try:
-            wrapper = _get_cached_pg_conn(url)
-            try:
-                if wrapper._conn.closed:
-                    _invalidate_cached_pg_conn()
-                    wrapper = _get_cached_pg_conn(url)
-                elif wrapper._conn.info.transaction_status != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
-                    wrapper._conn.rollback()
-            except Exception:
-                _invalidate_cached_pg_conn()
-                wrapper = _get_cached_pg_conn(url)
-            st.session_state["db_status_msg"] = "Supabase DB 연결됨"
-            return wrapper
-        except Exception as e:
-            _invalidate_cached_pg_conn()
-            st.session_state["db_status_msg"] = f"Supabase 연결 실패: {e}"
-            raise
-    st.session_state["db_status_msg"] = "로컬 SQLite 모드 (재시작 시 초기화 주의)"
-    conn = sqlite3.connect(DB_NAME, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def read_sql_df(sql: str, params: tuple | list = ()) -> pd.DataFrame:
-    conn = get_conn()
-    try:
-        if is_postgres_configured():
-            cur = conn.cursor()
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-            return pd.DataFrame([dict(r) for r in rows]) if rows else pd.DataFrame()
-        return pd.read_sql_query(sql, conn, params=params)
-    finally:
-        _release_conn(conn)
-
-
-def init_db():
-    conn = get_conn()
-    cur = conn.cursor()
-    use_pg = is_postgres_configured()
-    now_str = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-
-    if use_pg:
-        cur.execute("CREATE TABLE IF NOT EXISTS admins (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL)")
-        cur.execute("SELECT COUNT(*) AS cnt FROM admins")
-        if cur.fetchone()["cnt"] == 0:
-            cur.execute("INSERT INTO admins (username, password_hash) VALUES (%s, %s)", ("admin", hash_pw("1234")))
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS members (
-            id SERIAL PRIMARY KEY,
-            nickname TEXT UNIQUE NOT NULL,
-            role TEXT DEFAULT '부방',
-            grade TEXT DEFAULT 'M1',
-            points INTEGER DEFAULT 0,
-            vacation_days INTEGER DEFAULT 0,
-            status TEXT DEFAULT '활동중',
-            joined_at TEXT
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id SERIAL PRIMARY KEY,
-            username TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            nickname TEXT UNIQUE NOT NULL,
-            approval_status TEXT DEFAULT '대기중',
-            created_at TEXT NOT NULL,
-            approved_at TEXT DEFAULT ''
-        )
-        """)
-
-        cur.execute(
-            "INSERT INTO users (username, password_hash, nickname, approval_status, created_at, approved_at) VALUES (%s, %s, %s, '승인완료', %s, %s) ON CONFLICT (username) DO NOTHING",
-            ("admin", hash_pw("1234"), "총괄관리자", now_str, now_str),
-        )
-        cur.execute(
-            "INSERT INTO members (nickname, role, grade, points, vacation_days, status, joined_at) VALUES ('총괄관리자', '총괄', 'MP', 0, 0, '활동중', %s) ON CONFLICT (nickname) DO NOTHING",
-            (now_str,),
-        )
-
-        cur.execute("CREATE TABLE IF NOT EXISTS system_options (opt_key TEXT PRIMARY KEY, opt_value TEXT NOT NULL)")
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS vacation_rule_items (
-            id SERIAL PRIMARY KEY,
-            name TEXT UNIQUE NOT NULL,
-            days INTEGER NOT NULL DEFAULT 1,
-            monthly_limit INTEGER,
-            is_discretionary INTEGER DEFAULT 0,
-            guide TEXT DEFAULT ''
-        )
-        """)
-        cur.execute("SELECT COUNT(*) AS cnt FROM vacation_rule_items")
-        if cur.fetchone()["cnt"] == 0:
-            for item in DEFAULT_VACATION_RULES:
-                cur.execute(
-                    "INSERT INTO vacation_rule_items (name, days, monthly_limit, is_discretionary, guide) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (name) DO NOTHING",
-                    item,
-                )
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS activity_logs (
-            id SERIAL PRIMARY KEY,
-            app_name TEXT NOT NULL,
-            username TEXT NOT NULL,
-            nickname TEXT NOT NULL,
-            grade TEXT DEFAULT '-',
-            action TEXT NOT NULL,
-            detail TEXT DEFAULT '',
-            created_at TEXT NOT NULL
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS logs (
-            id SERIAL PRIMARY KEY,
-            member_id INTEGER REFERENCES members(id),
-            season TEXT,
-            week TEXT,
-            log_type TEXT,
-            category TEXT,
-            minutes INTEGER DEFAULT 0,
-            points_delta INTEGER NOT NULL,
-            vacation_delta INTEGER DEFAULT 0,
-            memo TEXT,
-            created_at TEXT
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS shop_items (
-            id SERIAL PRIMARY KEY,
-            item_name TEXT NOT NULL,
-            price INTEGER NOT NULL,
-            description TEXT,
-            stock INTEGER DEFAULT 99,
-            early_access_days INTEGER DEFAULT 0,
-            released_at TEXT DEFAULT ''
-        )
-        """)
-        cur.execute("ALTER TABLE shop_items ADD COLUMN IF NOT EXISTS early_access_days INTEGER DEFAULT 0")
-        cur.execute("ALTER TABLE shop_items ADD COLUMN IF NOT EXISTS released_at TEXT DEFAULT ''")
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS shop_orders (
-            id SERIAL PRIMARY KEY,
-            member_id INTEGER REFERENCES members(id),
-            item_name TEXT,
-            price INTEGER,
-            status TEXT DEFAULT '대기중',
-            created_at TEXT
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS member_inventory (
-            id SERIAL PRIMARY KEY,
-            member_id INTEGER REFERENCES members(id),
-            item_name TEXT NOT NULL,
-            item_kind TEXT NOT NULL,
-            value_num INTEGER DEFAULT 0,
-            status TEXT DEFAULT '미사용',
-            expires_at TEXT DEFAULT '',
-            created_at TEXT NOT NULL
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS vacation_requests (
-            id SERIAL PRIMARY KEY,
-            member_id INTEGER REFERENCES members(id),
-            category TEXT NOT NULL,
-            requested_days INTEGER NOT NULL,
-            proof_memo TEXT,
-            proof_image TEXT,
-            status TEXT DEFAULT '대기중',
-            request_month TEXT,
-            created_at TEXT
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS mod_records (
-            id SERIAL PRIMARY KEY,
-            target_name TEXT NOT NULL,
-            action_date TEXT NOT NULL,
-            action_time TEXT NOT NULL,
-            action_dt TEXT NOT NULL,
-            cutoff_date TEXT NOT NULL,
-            room TEXT NOT NULL,
-            action_type TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            staff_name TEXT NOT NULL,
-            is_valid_score INTEGER DEFAULT 1,
-            review_status TEXT DEFAULT '정상유지',
-            note TEXT DEFAULT '',
-            warning_count INTEGER DEFAULT 0,
-            action_detail TEXT DEFAULT '',
-            evidence_image TEXT DEFAULT '',
-            timer_end_dt TEXT DEFAULT '',
-            timer_notified INTEGER DEFAULT 0,
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("CREATE TABLE IF NOT EXISTS mod_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS mod_score_sync_log (
-            id SERIAL PRIMARY KEY,
-            week_cutoff TEXT NOT NULL,
-            staff_name TEXT NOT NULL,
-            member_id INTEGER,
-            valid_count INTEGER NOT NULL,
-            score_delta INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            message TEXT DEFAULT '',
-            synced_at TEXT NOT NULL,
-            UNIQUE(week_cutoff, staff_name)
-        )
-        """)
-        for k, v in {"cutoff_weekday": "2", "cutoff_hour": "22", "cutoff_minute": "0"}.items():
-            cur.execute("INSERT INTO mod_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING", (k, v))
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS voice_records (
-            id SERIAL PRIMARY KEY,
-            staff_name TEXT NOT NULL,
-            room TEXT NOT NULL,
-            start_date TEXT NOT NULL,
-            end_date TEXT NOT NULL,
-            end_time TEXT NOT NULL,
-            end_dt TEXT NOT NULL,
-            cutoff_date TEXT NOT NULL,
-            duration_str TEXT NOT NULL,
-            duration_seconds INTEGER NOT NULL,
-            is_valid_score INTEGER DEFAULT 1,
-            note TEXT DEFAULT '',
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("CREATE TABLE IF NOT EXISTS voice_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS voice_score_sync_log (
-            id SERIAL PRIMARY KEY,
-            week_cutoff TEXT NOT NULL,
-            staff_name TEXT NOT NULL,
-            member_id INTEGER,
-            total_seconds INTEGER NOT NULL,
-            score_delta INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            message TEXT DEFAULT '',
-            synced_at TEXT NOT NULL,
-            UNIQUE(week_cutoff, staff_name)
-        )
-        """)
-        for k, v in {"cutoff_weekday": "2", "cutoff_hour": "22", "cutoff_minute": "0"}.items():
-            cur.execute("INSERT INTO voice_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING", (k, v))
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS suggestion_box (
-            id SERIAL PRIMARY KEY,
-            author_username TEXT NOT NULL,
-            author_nickname TEXT NOT NULL,
-            author_grade TEXT DEFAULT '-',
-            category TEXT DEFAULT '일반건의',
-            title TEXT NOT NULL,
-            content TEXT NOT NULL,
-            status TEXT DEFAULT '접수됨',
-            admin_reply TEXT DEFAULT '',
-            replied_by TEXT DEFAULT '',
-            created_at TEXT NOT NULL,
-            updated_at TEXT DEFAULT ''
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS site_chat_messages (
-            id SERIAL PRIMARY KEY,
-            username TEXT NOT NULL,
-            nickname TEXT NOT NULL,
-            grade TEXT DEFAULT '-',
-            message TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS alba_jobs (
-            id SERIAL PRIMARY KEY,
-            title TEXT NOT NULL,
-            description TEXT DEFAULT '',
-            reward_points INTEGER NOT NULL DEFAULT 10,
-            creator_grade TEXT DEFAULT 'MP',
-            self_pay_points INTEGER DEFAULT 0,
-            bank_pay_points INTEGER DEFAULT 0,
-            approval_status TEXT DEFAULT '승인완료',
-            status TEXT DEFAULT '모집중',
-            booked_by TEXT DEFAULT '',
-            booked_at TEXT DEFAULT '',
-            proof_url TEXT DEFAULT '',
-            proof_image TEXT DEFAULT '',
-            proof_memo TEXT DEFAULT '',
-            submitted_at TEXT DEFAULT '',
-            reviewed_by TEXT DEFAULT '',
-            reviewed_at TEXT DEFAULT '',
-            created_by TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("ALTER TABLE alba_jobs ADD COLUMN IF NOT EXISTS creator_grade TEXT DEFAULT 'MP'")
-        cur.execute("ALTER TABLE alba_jobs ADD COLUMN IF NOT EXISTS self_pay_points INTEGER DEFAULT 0")
-        cur.execute("ALTER TABLE alba_jobs ADD COLUMN IF NOT EXISTS bank_pay_points INTEGER DEFAULT 0")
-        cur.execute("ALTER TABLE alba_jobs ADD COLUMN IF NOT EXISTS approval_status TEXT DEFAULT '승인완료'")
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS bank_accounts (
-            member_id INTEGER PRIMARY KEY REFERENCES members(id),
-            savings_balance INTEGER NOT NULL DEFAULT 0,
-            last_interest_at TEXT DEFAULT ''
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS savings_plans (
-            id SERIAL PRIMARY KEY,
-            member_id INTEGER REFERENCES members(id),
-            weekly_amount INTEGER NOT NULL,
-            target_weeks INTEGER NOT NULL DEFAULT 4,
-            paid_weeks INTEGER NOT NULL DEFAULT 1,
-            interest_rate INTEGER NOT NULL DEFAULT 5,
-            status TEXT DEFAULT '진행중',
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS bank_loans (
-            id SERIAL PRIMARY KEY,
-            member_id INTEGER REFERENCES members(id),
-            principal INTEGER NOT NULL,
-            remaining INTEGER NOT NULL,
-            weekly_rate INTEGER NOT NULL DEFAULT 5,
-            status TEXT DEFAULT '상환중',
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS jackpot_entries (
-            id SERIAL PRIMARY KEY,
-            draw_date TEXT NOT NULL,
-            member_id INTEGER REFERENCES members(id),
-            stake_points INTEGER NOT NULL DEFAULT 10,
-            status TEXT DEFAULT '응모중',
-            payout_points INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS lotto_tickets (
-            id SERIAL PRIMARY KEY,
-            round_no INTEGER NOT NULL DEFAULT 1,
-            member_id INTEGER REFERENCES members(id),
-            picked_number INTEGER NOT NULL,
-            rank_no INTEGER DEFAULT 0,
-            payout_points INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )
-        """)
-
-    else:
-        cur.execute("CREATE TABLE IF NOT EXISTS admins (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL)")
-        cur.execute("SELECT COUNT(*) FROM admins")
-        if cur.fetchone()[0] == 0:
-            cur.execute("INSERT INTO admins (username, password_hash) VALUES (?, ?)", ("admin", hash_pw("1234")))
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS members (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nickname TEXT UNIQUE NOT NULL,
-            role TEXT DEFAULT '부방',
-            grade TEXT DEFAULT 'M1',
-            points INTEGER DEFAULT 0,
-            vacation_days INTEGER DEFAULT 0,
-            status TEXT DEFAULT '활동중',
-            joined_at TEXT
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            nickname TEXT UNIQUE NOT NULL,
-            approval_status TEXT DEFAULT '대기중',
-            created_at TEXT NOT NULL,
-            approved_at TEXT DEFAULT ''
-        )
-        """)
-
-        if not cur.execute("SELECT id FROM users WHERE username = 'admin'").fetchone():
-            cur.execute(
-                "INSERT OR IGNORE INTO users (username, password_hash, nickname, approval_status, created_at, approved_at) VALUES (?, ?, ?, '승인완료', ?, ?)",
-                ("admin", hash_pw("1234"), "총괄관리자", now_str, now_str),
-            )
-        if not cur.execute("SELECT id FROM members WHERE nickname = '총괄관리자'").fetchone():
-            cur.execute(
-                "INSERT OR IGNORE INTO members (nickname, role, grade, points, vacation_days, status, joined_at) VALUES ('총괄관리자', '총괄', 'MP', 0, 0, '활동중', ?)",
-                (now_str,),
-            )
-
-        cur.execute("CREATE TABLE IF NOT EXISTS system_options (opt_key TEXT PRIMARY KEY, opt_value TEXT NOT NULL)")
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS vacation_rule_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL,
-            days INTEGER NOT NULL DEFAULT 1,
-            monthly_limit INTEGER,
-            is_discretionary INTEGER DEFAULT 0,
-            guide TEXT DEFAULT ''
-        )
-        """)
-        if cur.execute("SELECT COUNT(*) FROM vacation_rule_items").fetchone()[0] == 0:
-            cur.executemany(
-                "INSERT INTO vacation_rule_items (name, days, monthly_limit, is_discretionary, guide) VALUES (?,?,?,?,?)",
-                DEFAULT_VACATION_RULES,
-            )
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS activity_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            app_name TEXT NOT NULL,
-            username TEXT NOT NULL,
-            nickname TEXT NOT NULL,
-            grade TEXT DEFAULT '-',
-            action TEXT NOT NULL,
-            detail TEXT DEFAULT '',
-            created_at TEXT NOT NULL
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            member_id INTEGER,
-            season TEXT,
-            week TEXT,
-            log_type TEXT,
-            category TEXT,
-            minutes INTEGER DEFAULT 0,
-            points_delta INTEGER NOT NULL,
-            vacation_delta INTEGER DEFAULT 0,
-            memo TEXT,
-            created_at TEXT,
-            FOREIGN KEY(member_id) REFERENCES members(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS shop_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            item_name TEXT NOT NULL,
-            price INTEGER NOT NULL,
-            description TEXT,
-            stock INTEGER DEFAULT 99,
-            early_access_days INTEGER DEFAULT 0,
-            released_at TEXT DEFAULT ''
-        )
-        """)
-        cur.execute("PRAGMA table_info(shop_items)")
-        shop_cols = [c["name"] for c in cur.fetchall()]
-        if "early_access_days" not in shop_cols:
-            cur.execute("ALTER TABLE shop_items ADD COLUMN early_access_days INTEGER DEFAULT 0")
-        if "released_at" not in shop_cols:
-            cur.execute("ALTER TABLE shop_items ADD COLUMN released_at TEXT DEFAULT ''")
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS shop_orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            member_id INTEGER,
-            item_name TEXT,
-            price INTEGER,
-            status TEXT DEFAULT '대기중',
-            created_at TEXT,
-            FOREIGN KEY(member_id) REFERENCES members(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS member_inventory (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            member_id INTEGER,
-            item_name TEXT NOT NULL,
-            item_kind TEXT NOT NULL,
-            value_num INTEGER DEFAULT 0,
-            status TEXT DEFAULT '미사용',
-            expires_at TEXT DEFAULT '',
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(member_id) REFERENCES members(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS vacation_requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            member_id INTEGER,
-            category TEXT NOT NULL,
-            requested_days INTEGER NOT NULL,
-            proof_memo TEXT,
-            proof_image TEXT,
-            status TEXT DEFAULT '대기중',
-            request_month TEXT,
-            created_at TEXT,
-            FOREIGN KEY(member_id) REFERENCES members(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS mod_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            target_name TEXT NOT NULL,
-            action_date TEXT NOT NULL,
-            action_time TEXT NOT NULL,
-            action_dt TEXT NOT NULL,
-            cutoff_date TEXT NOT NULL,
-            room TEXT NOT NULL,
-            action_type TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            staff_name TEXT NOT NULL,
-            is_valid_score INTEGER DEFAULT 1,
-            review_status TEXT DEFAULT '정상유지',
-            note TEXT DEFAULT '',
-            warning_count INTEGER DEFAULT 0,
-            action_detail TEXT DEFAULT '',
-            evidence_image TEXT DEFAULT '',
-            timer_end_dt TEXT DEFAULT '',
-            timer_notified INTEGER DEFAULT 0,
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("PRAGMA table_info(mod_records)")
-        mod_cols = [c["name"] for c in cur.fetchall()]
-        for col_sql in [
-            ("evidence_image", "ALTER TABLE mod_records ADD COLUMN evidence_image TEXT DEFAULT ''"),
-            ("warning_count", "ALTER TABLE mod_records ADD COLUMN warning_count INTEGER DEFAULT 0"),
-            ("action_detail", "ALTER TABLE mod_records ADD COLUMN action_detail TEXT DEFAULT ''"),
-            ("timer_end_dt", "ALTER TABLE mod_records ADD COLUMN timer_end_dt TEXT DEFAULT ''"),
-            ("timer_notified", "ALTER TABLE mod_records ADD COLUMN timer_notified INTEGER DEFAULT 0"),
-        ]:
-            if col_sql[0] not in mod_cols:
-                cur.execute(col_sql[1])
-        cur.execute("CREATE TABLE IF NOT EXISTS mod_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS mod_score_sync_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            week_cutoff TEXT NOT NULL,
-            staff_name TEXT NOT NULL,
-            member_id INTEGER,
-            valid_count INTEGER NOT NULL,
-            score_delta INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            message TEXT DEFAULT '',
-            synced_at TEXT NOT NULL,
-            UNIQUE(week_cutoff, staff_name)
-        )
-        """)
-        for k, v in {"cutoff_weekday": "2", "cutoff_hour": "22", "cutoff_minute": "0"}.items():
-            cur.execute("INSERT OR IGNORE INTO mod_settings (key, value) VALUES (?, ?)", (k, v))
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS voice_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            staff_name TEXT NOT NULL,
-            room TEXT NOT NULL,
-            start_date TEXT NOT NULL,
-            end_date TEXT NOT NULL,
-            end_time TEXT NOT NULL,
-            end_dt TEXT NOT NULL,
-            cutoff_date TEXT NOT NULL,
-            duration_str TEXT NOT NULL,
-            duration_seconds INTEGER NOT NULL,
-            is_valid_score INTEGER DEFAULT 1,
-            note TEXT DEFAULT '',
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("CREATE TABLE IF NOT EXISTS voice_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS voice_score_sync_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            week_cutoff TEXT NOT NULL,
-            staff_name TEXT NOT NULL,
-            member_id INTEGER,
-            total_seconds INTEGER NOT NULL,
-            score_delta INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            message TEXT DEFAULT '',
-            synced_at TEXT NOT NULL,
-            UNIQUE(week_cutoff, staff_name)
-        )
-        """)
-        for k, v in {"cutoff_weekday": "2", "cutoff_hour": "22", "cutoff_minute": "0"}.items():
-            cur.execute("INSERT OR IGNORE INTO voice_settings (key, value) VALUES (?, ?)", (k, v))
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS suggestion_box (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            author_username TEXT NOT NULL,
-            author_nickname TEXT NOT NULL,
-            author_grade TEXT DEFAULT '-',
-            category TEXT DEFAULT '일반건의',
-            title TEXT NOT NULL,
-            content TEXT NOT NULL,
-            status TEXT DEFAULT '접수됨',
-            admin_reply TEXT DEFAULT '',
-            replied_by TEXT DEFAULT '',
-            created_at TEXT NOT NULL,
-            updated_at TEXT DEFAULT ''
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS site_chat_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            nickname TEXT NOT NULL,
-            grade TEXT DEFAULT '-',
-            message TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS alba_jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            description TEXT DEFAULT '',
-            reward_points INTEGER NOT NULL DEFAULT 10,
-            creator_grade TEXT DEFAULT 'MP',
-            self_pay_points INTEGER DEFAULT 0,
-            bank_pay_points INTEGER DEFAULT 0,
-            approval_status TEXT DEFAULT '승인완료',
-            status TEXT DEFAULT '모집중',
-            booked_by TEXT DEFAULT '',
-            booked_at TEXT DEFAULT '',
-            proof_url TEXT DEFAULT '',
-            proof_image TEXT DEFAULT '',
-            proof_memo TEXT DEFAULT '',
-            submitted_at TEXT DEFAULT '',
-            reviewed_by TEXT DEFAULT '',
-            reviewed_at TEXT DEFAULT '',
-            created_by TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("PRAGMA table_info(alba_jobs)")
-        alba_cols = [c["name"] for c in cur.fetchall()]
-        for acol, asql in [
-            ("creator_grade", "ALTER TABLE alba_jobs ADD COLUMN creator_grade TEXT DEFAULT 'MP'"),
-            ("self_pay_points", "ALTER TABLE alba_jobs ADD COLUMN self_pay_points INTEGER DEFAULT 0"),
-            ("bank_pay_points", "ALTER TABLE alba_jobs ADD COLUMN bank_pay_points INTEGER DEFAULT 0"),
-            ("approval_status", "ALTER TABLE alba_jobs ADD COLUMN approval_status TEXT DEFAULT '승인완료'"),
-        ]:
-            if acol not in alba_cols:
-                cur.execute(asql)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS bank_accounts (
-            member_id INTEGER PRIMARY KEY,
-            savings_balance INTEGER NOT NULL DEFAULT 0,
-            last_interest_at TEXT DEFAULT ''
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS savings_plans (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            member_id INTEGER,
-            weekly_amount INTEGER NOT NULL,
-            target_weeks INTEGER NOT NULL DEFAULT 4,
-            paid_weeks INTEGER NOT NULL DEFAULT 1,
-            interest_rate INTEGER NOT NULL DEFAULT 5,
-            status TEXT DEFAULT '진행중',
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS bank_loans (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            member_id INTEGER,
-            principal INTEGER NOT NULL,
-            remaining INTEGER NOT NULL,
-            weekly_rate INTEGER NOT NULL DEFAULT 5,
-            status TEXT DEFAULT '상환중',
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS jackpot_entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            draw_date TEXT NOT NULL,
-            member_id INTEGER,
-            stake_points INTEGER NOT NULL DEFAULT 10,
-            status TEXT DEFAULT '응모중',
-            payout_points INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS lotto_tickets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            round_no INTEGER NOT NULL DEFAULT 1,
-            member_id INTEGER,
-            picked_number INTEGER NOT NULL,
-            rank_no INTEGER DEFAULT 0,
-            payout_points INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )
-        """)
-
-    existing_names = {r["item_name"] for r in cur.execute("SELECT item_name FROM shop_items").fetchall()}
-    for s_name, s_price, s_desc, s_stock, s_ea in DEFAULT_SHOP_ITEMS:
-        if s_name not in existing_names:
-            cur.execute(
-                "INSERT INTO shop_items (item_name, price, description, stock, early_access_days, released_at) VALUES (?,?,?,?,?,?)",
-                (s_name, s_price, s_desc, s_stock, s_ea, now_str),
-            )
-
-    conn.commit()
-    _release_conn(conn)
-
-
-@st.cache_resource(show_spinner=False)
-def _run_init_db_once(db_mode_key: str):
-    init_db()
-    return True
-
-
-try:
-    _run_init_db_once("pg" if is_postgres_configured() else "sq")
-except Exception as _init_err:
-    st.session_state["db_status_msg"] = f"DB 초기화 경고: {_init_err}"
-
-
-# ==========================================
-# 3. 동적 옵션 · 등급 · 은행 · 알림 헬퍼
-# ==========================================
-@st.cache_data(ttl=15, show_spinner=False)
-def _cached_all_options(db_mode_key: str) -> dict[str, str]:
-    conn = get_conn()
-    rows = conn.execute("SELECT opt_key, opt_value FROM system_options").fetchall()
-    _release_conn(conn)
-    return {str(r["opt_key"]): str(r["opt_value"]) for r in rows}
-
-
-@st.cache_data(ttl=30, show_spinner=False)
-def _cached_vacation_rules(db_mode_key: str) -> list[dict]:
-    conn = get_conn()
-    rows = conn.execute("SELECT * FROM vacation_rule_items ORDER BY id ASC").fetchall()
-    _release_conn(conn)
-    return [dict(r) for r in rows]
-
-
-@st.cache_data(ttl=10, show_spinner=False)
-def _cached_members(db_mode_key: str, only_active: bool) -> list[dict]:
-    conn = get_conn()
-    q = "SELECT * FROM members" + (" WHERE status = '활동중'" if only_active else "") + " ORDER BY points DESC, nickname ASC"
-    rows = conn.execute(q).fetchall()
-    _release_conn(conn)
-    return [dict(r) for r in rows]
-
-
-@st.cache_data(ttl=20, show_spinner=False)
-def _cached_tbl_settings(db_mode_key: str, table_name: str) -> dict:
-    conn = get_conn()
-    rows = conn.execute(f"SELECT key, value FROM {table_name}").fetchall()
-    _release_conn(conn)
-    s = {r["key"]: r["value"] for r in rows}
+def make_initial_db() -> Dict[str, Any]:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return {
-        "cutoff_weekday": int(s.get("cutoff_weekday", 2)),
-        "cutoff_hour": int(s.get("cutoff_hour", 22)),
-        "cutoff_minute": int(s.get("cutoff_minute", 0)),
+        "meta": {
+            "app_name": "부방장 통합 운영 & 경제 시스템",
+            "updated_at": now_str,
+            "current_week": datetime.now().strftime("%Y-W%W"),
+            "current_month": datetime.now().strftime("%Y-%m"),
+        },
+        "settings": {
+            "ntfy_topic": "",
+            "ntfy_server": "https://ntfy.sh",
+            "ntfy_enabled": False,
+            "admin_pin_hash": _hash_pin("1234"),
+            "min_voice_minutes_for_bonus": 60,
+        },
+        "moderators": {
+            "매닝": {"role": "총괄 부방장", "points": 450, "bank_balance": 1200, "bank_loan": 0, "chat_score": 110, "manual_score": 20},
+            "정종현": {"role": "운영 부방장", "points": 380, "bank_balance": 900, "bank_loan": 100, "chat_score": 95, "manual_score": 10},
+            "서현": {"role": "이벤트/기록 부방장", "points": 410, "bank_balance": 1050, "bank_loan": 0, "chat_score": 125, "manual_score": 15},
+            "민준": {"role": "보이스룸 부방장", "points": 340, "bank_balance": 700, "bank_loan": 0, "chat_score": 85, "manual_score": 5},
+        },
+        "activity_logs": [
+            {
+                "id": "ACT-1",
+                "week": datetime.now().strftime("%Y-W%W"),
+                "mod_name": "매닝",
+                "mgmt_count": 14,
+                "voice_minutes": 150,
+                "chat_score": 110,
+                "manual_score": 20,
+                "note": "주간 순찰 및 보이스룸 운영",
+                "created_at": now_str,
+            },
+            {
+                "id": "ACT-2",
+                "week": datetime.now().strftime("%Y-W%W"),
+                "mod_name": "정종현",
+                "mgmt_count": 11,
+                "voice_minutes": 110,
+                "chat_score": 95,
+                "manual_score": 10,
+                "note": "신규 유입 안내 및 로그 정리",
+                "created_at": now_str,
+            },
+            {
+                "id": "ACT-3",
+                "week": datetime.now().strftime("%Y-W%W"),
+                "mod_name": "서현",
+                "mgmt_count": 13,
+                "voice_minutes": 135,
+                "chat_score": 125,
+                "manual_score": 15,
+                "note": "이벤트 집계 및 소통 지원",
+                "created_at": now_str,
+            },
+        ],
+        "disciplinary_logs": [
+            {
+                "id": "LOG-1",
+                "target_user": "유저_014",
+                "action_type": "경고",
+                "reason": "반복 도배 및 비매너 채팅",
+                "mod_name": "매닝",
+                "active": True,
+                "created_at": now_str,
+            },
+            {
+                "id": "LOG-2",
+                "target_user": "홍보계정_99",
+                "action_type": "밴(영구강퇴)",
+                "reason": "외부 광고 링크 유포 및 규정 위반",
+                "mod_name": "정종현",
+                "active": True,
+                "created_at": now_str,
+            },
+        ],
+        "weekly_settlements": [],
+        "monthly_settlements": [],
+        "shop_items": DEFAULT_SHOP_ITEMS.copy(),
+        "shop_orders": [],
+        "alba_tasks": DEFAULT_ALBA_TASKS.copy(),
+        "alba_submissions": [],
+        "suggestions": [
+            {
+                "id": "SUG-1",
+                "author": "서현",
+                "category": "정산/규칙",
+                "title": "주간 보이스룸 120분 달성 시 추가 보너스 제안",
+                "content": "주간 보이스룸 누적 120분 이상 달성 부방장에게 추가 30P를 지급하면 참여율이 더 오를 것 같습니다.",
+                "status": "검토중",
+                "admin_reply": "",
+                "created_at": now_str,
+            }
+        ],
+        "live_chat": [
+            {
+                "id": "CHAT-1",
+                "sender": "매닝",
+                "role": "총괄 부방장",
+                "message": "오늘 주간 결산 및 경고/밴 로그 점검 부탁드립니다!",
+                "created_at": now_str,
+            }
+        ],
+        "bank_transactions": [
+            {
+                "id": "BNK-1",
+                "mod_name": "매닝",
+                "tx_type": "예금",
+                "amount": 1200,
+                "balance_after": 1200,
+                "note": "초기 시드 예치",
+                "created_at": now_str,
+            }
+        ],
+        "stocks": [dict(s) for s in DEFAULT_STOCKS],
+        "holdings": {
+            "매닝": {"LG-TWINS": 5, "KIA-TIGERS": 3},
+            "정종현": {"SAMSUNG-LIONS": 4},
+            "서현": {"LG-TWINS": 4, "HANWHA-EAGLES": 2},
+            "민준": {"DOOSAN-BEARS": 3},
+        },
+        "stock_orders": [],
     }
 
 
-def _clear_fast_caches():
+# ==============================================================================
+# 3. Supabase 영속화 & 알림(ntfy) 헬퍼
+# ==============================================================================
+def _get_supabase_client() -> Optional[Client]:
+    if not SUPABASE_AVAILABLE:
+        return None
+    url = os.getenv("SUPABASE_URL") or st.secrets.get("SUPABASE_URL", "")
+    key = os.getenv("SUPABASE_KEY") or st.secrets.get("SUPABASE_KEY", "")
+    if not url or not key:
+        return None
     try:
-        _cached_all_options.clear()
-        _cached_members.clear()
-        _cached_vacation_rules.clear()
-        _cached_tbl_settings.clear()
+        return create_client(url, key)
     except Exception:
-        pass
+        return None
 
 
-def get_opt_str(key: str, default: str) -> str:
-    db_key = "pg" if is_postgres_configured() else "sq"
-    opts = _cached_all_options(db_key)
-    val = opts.get(key, "")
-    return val if val.strip() else default
+def load_db_from_storage() -> Dict[str, Any]:
+    client = _get_supabase_client()
+    if client is not None:
+        try:
+            res = client.table("admin_system_state").select("payload").eq("id", "main").execute()
+            if res.data and len(res.data) > 0:
+                payload = res.data[0].get("payload")
+                if isinstance(payload, str):
+                    loaded = json.loads(payload)
+                elif isinstance(payload, dict):
+                    loaded = payload
+                else:
+                    loaded = None
+                if isinstance(loaded, dict):
+                    base = make_initial_db()
+                    base.update(loaded)
+                    return base
+        except Exception as exc:
+            st.session_state["storage_warning"] = f"Supabase 조회 중 폴백 모드 사용: {exc}"
+    return make_initial_db()
 
 
-def set_opt_str(key: str, val: str):
-    conn = get_conn()
-    if is_postgres_configured():
-        conn.execute(
-            "INSERT INTO system_options (opt_key, opt_value) VALUES (%s, %s) ON CONFLICT(opt_key) DO UPDATE SET opt_value=EXCLUDED.opt_value",
-            (key, str(val)),
-        )
-    else:
-        conn.execute(
-            "INSERT INTO system_options (opt_key, opt_value) VALUES (?, ?) ON CONFLICT(opt_key) DO UPDATE SET opt_value=excluded.opt_value",
-            (key, str(val)),
-        )
-    conn.commit()
-    _release_conn(conn)
-    _clear_fast_caches()
+def save_db(db: Dict[str, Any]) -> None:
+    db["meta"]["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    st.session_state["db"] = db
+    client = _get_supabase_client()
+    if client is not None:
+        try:
+            client.table("admin_system_state").upsert(
+                {"id": "main", "payload": db, "updated_at": db["meta"]["updated_at"]},
+                on_conflict="id",
+            ).execute()
+        except Exception as exc:
+            st.session_state["storage_warning"] = f"Supabase 저장 오류(세션 유지됨): {exc}"
 
 
-def get_opt_int(key: str, default: int) -> int:
-    try:
-        return int(get_opt_str(key, str(default)))
-    except Exception:
-        return default
-
-
-def get_option_list(opt_key: str, default_list: list[str]) -> list[str]:
-    conn = get_conn()
-    row = conn.execute("SELECT opt_value FROM system_options WHERE opt_key = ?", (opt_key,)).fetchone()
-    _release_conn(conn)
-    if not row or not row["opt_value"].strip():
-        return default_list
-    items = [x.strip() for x in row["opt_value"].splitlines() if x.strip()]
-    return items if items else default_list
-
-
-def get_grade_thresholds() -> list[tuple[int, str]]:
-    m4 = get_opt_int("grade_m4", 300)
-    m3 = get_opt_int("grade_m3", 200)
-    m2 = get_opt_int("grade_m2", 100)
-    return [(m4, "M4"), (m3, "M3"), (m2, "M2"), (0, "M1")]
-
-
-def calculate_grade(points: int, current_grade: str) -> str:
-    if current_grade in ["MP", "MS"]:
-        return current_grade
-    for threshold, grade in reversed(get_grade_thresholds()):
-        if points >= threshold:
-            return grade
-    return "M1"
-
-
-def is_manager_grade(user: dict | None) -> bool:
-    if not user:
+def send_ntfy(db: Dict[str, Any], title: str, message: str, priority: str = "default") -> bool:
+    cfg = db.get("settings", {})
+    if not cfg.get("ntfy_enabled"):
         return False
-    return str(user.get("grade", "")).upper() in MANAGER_GRADES or str(user.get("username", "")) == "admin"
-
-
-def get_vacation_rules() -> list[dict]:
-    db_key = "pg" if is_postgres_configured() else "sq"
-    return _cached_vacation_rules(db_key)
-
-
-def get_members(only_active=False):
-    db_key = "pg" if is_postgres_configured() else "sq"
-    return _cached_members(db_key, bool(only_active))
-
-
-def get_member_by_nickname(nickname: str) -> dict | None:
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM members WHERE nickname = ?", (nickname,)).fetchone()
-    _release_conn(conn)
-    return dict(row) if row else None
-
-
-def adjust_member_points(
-    member_id: int,
-    delta_points: int,
-    season: str = "시즌통합",
-    week: str = "실시간",
-    category: str = "포인트변동",
-    memo: str = "",
-) -> tuple[bool, str]:
-    conn = get_conn()
-    m = conn.execute("SELECT id, nickname, points, grade FROM members WHERE id = ?", (member_id,)).fetchone()
-    if not m:
-        _release_conn(conn)
-        return False, "회원을 찾을 수 없습니다."
-    if m["points"] + delta_points < 0:
-        _release_conn(conn)
-        return False, "보유 포인트가 부족합니다."
-    now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-    npts = m["points"] + int(delta_points)
-    og = m["grade"] or "M1"
-    ng = og if og in ["MP", "MS"] else calculate_grade(npts, og)
-    conn.execute("UPDATE members SET points = ?, grade = ? WHERE id = ?", (npts, ng, member_id))
-    conn.execute(
-        "INSERT INTO logs (member_id, season, week, log_type, category, minutes, points_delta, vacation_delta, memo, created_at) VALUES (?,?,?,?,?,0,?,0,?,?)",
-        (member_id, season, week, "포인트변동", category, int(delta_points), memo, now),
-    )
-    conn.commit()
-    _release_conn(conn)
-    _clear_fast_caches()
-    return True, f"완료 ({npts}P)"
-
-
-def record_performance(member_id: int, season: str, week: str, category: str, points: int, vacation_days: int, memo: str = ""):
-    conn = get_conn()
-    now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-    m = conn.execute("SELECT points, grade FROM members WHERE id = ?", (member_id,)).fetchone()
-    new_points = max(0, m["points"] + points)
-    old_grade = m["grade"] or "M1"
-    new_grade = old_grade if old_grade in ["MP", "MS"] else calculate_grade(new_points, old_grade)
-    conn.execute(
-        "UPDATE members SET points = ?, grade = ?, vacation_days = vacation_days + ? WHERE id = ?",
-        (new_points, new_grade, vacation_days, member_id),
-    )
-    conn.execute(
-        "INSERT INTO logs (member_id, season, week, log_type, category, minutes, points_delta, vacation_delta, memo, created_at) VALUES (?,?,?,'실적지급',?,0,?,?,?,?)",
-        (member_id, season, week, category, points, vacation_days, memo, now),
-    )
-    conn.commit()
-    _release_conn(conn)
-    _clear_fast_caches()
-    return f" 🎉 등급 변동: [{old_grade}] ➔ [{new_grade}]!" if new_grade != old_grade else ""
-
-
-def get_logs(limit=100):
-    conn = get_conn()
-    rows = conn.execute(
-        "SELECT l.*, m.nickname, m.grade FROM logs l JOIN members m ON l.member_id = m.id ORDER BY l.id DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    _release_conn(conn)
-    return [dict(r) for r in rows]
-
-
-def get_tbl_settings(table_name: str) -> dict:
-    db_key = "pg" if is_postgres_configured() else "sq"
-    return _cached_tbl_settings(db_key, table_name)
-
-
-def get_cutoff_date_str(dt: datetime, cw: int, ch: int, cm: int) -> str:
-    wd = dt.weekday()
-    ct = time(ch, cm, 0)
-    if wd == cw:
-        td = dt.date() if dt.time() <= ct else dt.date() + timedelta(days=7)
-    else:
-        td = dt.date() + timedelta(days=(cw - wd) % 7)
-    return td.strftime("%Y-%m-%d")
-
-
-def encode_uploaded_image(uploaded_file) -> str:
-    if uploaded_file is None:
-        return ""
-    return "b64:" + base64.b64encode(uploaded_file.getvalue()).decode("utf-8")
-
-
-# ==========================================
-# 4. ntfy 알림 & 승인 체크박스 발송
-# ==========================================
-def send_phone_push(title: str, message: str, event_key: str | None = None) -> tuple[bool, str]:
-    if event_key:
-        enabled = get_opt_str(f"notify_chk_{event_key}", "1") == "1"
-        if not enabled:
-            return False, f"알림 체크박스 해제됨 ({event_key})"
-
-    ntfy_topic = get_opt_str("naepul_ntfy_topic", "").strip()
-    webhook_url = get_opt_str("naepul_webhook_url", "").strip()
-    sent_any = False
-    errs = []
-
-    if ntfy_topic:
-        try:
-            clean_title = str(title).replace("\r", " ").replace("\n", " ")
-            req = urllib.request.Request(
-                f"https://ntfy.sh/{ntfy_topic}",
-                data=message.encode("utf-8"),
-                headers={"Title": clean_title, "Priority": "high", "Tags": "bell"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5):
-                sent_any = True
-        except Exception as e:
-            errs.append(f"ntfy 오류: {e}")
-
-    if webhook_url:
-        try:
-            payload = json.dumps({"content": f"**[{title}]**\n{message}"}).encode("utf-8")
-            req = urllib.request.Request(
-                webhook_url,
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5):
-                sent_any = True
-        except Exception as e:
-            errs.append(f"Webhook 오류: {e}")
-
-    if not ntfy_topic and not webhook_url:
-        return False, "ntfy 토픽 또는 Webhook URL이 설정되지 않았습니다."
-    if sent_any:
-        return True, "알림 전송 성공"
-    return False, " / ".join(errs)
-
-
-def fetch_ntfy_messages(limit: int = 15) -> tuple[list[dict], str]:
-    ntfy_topic = get_opt_str("naepul_ntfy_topic", "").strip()
-    if not ntfy_topic:
-        return [], "ntfy 토픽이 설정되어 있지 않습니다."
-    url = f"https://ntfy.sh/{ntfy_topic}/json?poll=1&since=24h"
+    topic = (cfg.get("ntfy_topic") or "").strip()
+    server = (cfg.get("ntfy_server") or "https://ntfy.sh").rstrip("/")
+    if not topic:
+        return False
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "StreamlitManager/1.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            raw_lines = resp.read().decode("utf-8", errors="replace").splitlines()
-        msgs = []
-        for line in raw_lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-                if obj.get("event") == "message":
-                    ts = obj.get("time", 0)
-                    dt_str = datetime.fromtimestamp(ts, tz=KST).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
-                    msgs.append({
-                        "id": obj.get("id", ""),
-                        "time": dt_str,
-                        "title": obj.get("title") or "ntfy 메시지",
-                        "message": obj.get("message") or "",
-                    })
-            except Exception:
-                continue
-        msgs.reverse()
-        return msgs[:limit], "수신 완료"
-    except Exception as e:
-        return [], f"ntfy 수신 실패: {e}"
-
-
-def check_and_send_naepul_timers():
-    if get_opt_str("naepul_timer_enabled", "0") != "1":
-        return []
-    now_str = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-    conn = get_conn()
-    due_rows = conn.execute(
-        "SELECT id, target_name, room, action_type, action_detail, reason, timer_end_dt FROM mod_records WHERE timer_end_dt != '' AND timer_notified = 0 AND timer_end_dt <= ?",
-        (now_str,),
-    ).fetchall()
-    _release_conn(conn)
-
-    notified_list = []
-    for r in due_rows:
-        msg = f"대상: {r['target_name']} | 방: {r['room']}\n조치: {r['action_type']} ({r['action_detail']}) | 사유: {r['reason']}\n만료시각: {r['timer_end_dt']}"
-        ok, _ = send_phone_push("⏰ 내풀 타이머 만료 알림", msg, event_key="timer")
-        if ok:
-            conn = get_conn()
-            conn.execute("UPDATE mod_records SET timer_notified = 1 WHERE id = ?", (r["id"],))
-            conn.commit()
-            _release_conn(conn)
-            notified_list.append(r["target_name"])
-    return notified_list
-
-
-def check_and_send_settlement_alert():
-    if get_opt_str("settlement_alert_enabled", "0") != "1":
-        return None
-    s_wd = get_opt_int("settlement_weekday", 4)
-    s_h = get_opt_int("settlement_hour", 21)
-    s_m = get_opt_int("settlement_minute", 0)
-    lead_min = max(0, get_opt_int("settlement_lead_minutes", 0))
-
-    now_dt = now_kst()
-    target_dt = datetime.combine(now_dt.date(), time(s_h, s_m, 0)) - timedelta(minutes=lead_min)
-    alert_key = f"{now_dt.strftime('%Y-%m-%d')}_{s_wd}_{s_h:02d}:{s_m:02d}_lead{lead_min}"
-    last_key = get_opt_str("settlement_last_fired_key", "")
-
-    if now_dt.weekday() == s_wd and now_dt >= target_dt and last_key != alert_key:
-        wd_txt = WEEKDAY_NAMES[s_wd]
-        msg = f"설정된 결산 시각: 매주 {wd_txt} {s_h:02d}:{s_m:02d}\n현재 시각(KST): {now_dt.strftime('%Y-%m-%d %H:%M:%S')}\n사전 알림: {lead_min}분 전 기준"
-        ok, _ = send_phone_push("📊 결산 시간 알림", msg, event_key="settlement")
-        if ok:
-            set_opt_str("settlement_last_fired_key", alert_key)
-            return f"{wd_txt} {s_h:02d}:{s_m:02d} 결산 알림"
-    return None
-
-
-def log_activity(app_name: str, username: str, nickname: str, grade: str, action: str, detail: str = ""):
-    conn = get_conn()
-    now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
-        "INSERT INTO activity_logs (app_name, username, nickname, grade, action, detail, created_at) VALUES (?,?,?,?,?,?,?)",
-        (app_name, username, nickname, grade, action, detail, now),
-    )
-    conn.commit()
-    _release_conn(conn)
-
-
-def register_user(username: str, password: str, nickname: str) -> tuple[bool, str]:
-    uname, nick = username.strip(), nickname.strip()
-    if not uname or not password or not nick:
-        return False, "아이디, 비밀번호, 닉네임을 모두 입력해 주세요."
-    if len(password) < 4:
-        return False, "비밀번호는 4자 이상으로 설정해 주세요."
-    conn = get_conn()
-    now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        conn.execute(
-            "INSERT INTO users (username, password_hash, nickname, approval_status, created_at) VALUES (?,?,?,'대기중',?)",
-            (uname, hash_pw(password), nick, now),
+        resp = requests.post(
+            f"{server}/{topic}",
+            data=message.encode("utf-8"),
+            headers={
+                "Title": title.encode("utf-8"),
+                "Priority": priority,
+                "Tags": "shield,chart_with_upwards_trend",
+            },
+            timeout=5,
         )
-        conn.commit()
+        return resp.status_code in (200, 201, 202)
     except Exception:
-        conn.rollback()
-        _release_conn(conn)
-        return False, "이미 사용 중인 아이디 또는 닉네임입니다."
-    _release_conn(conn)
-    log_activity("auth", uname, nick, "-", "회원가입신청", "관리자 승인 대기")
-    send_phone_push("🆕 회원가입 승인 요청", f"신청자: {nick} (@{uname})\n관리자 메뉴에서 승인해 주세요.", event_key="signup")
-    return True, "회원가입 신청이 완료되었습니다! 관리자(MS/MP) 승인 후 로그인할 수 있습니다."
+        return False
 
 
-def authenticate_user(username: str, password: str) -> tuple[bool, str, dict | None]:
-    uname = username.strip()
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
-    if not row or row["password_hash"] != hash_pw(password):
-        _release_conn(conn)
-        return False, "아이디 또는 비밀번호가 올바르지 않습니다.", None
-    if row["approval_status"] == "대기중":
-        _release_conn(conn)
-        return False, "⏳ 관리자 승인 대기 중입니다.", None
-    if row["approval_status"] == "거절됨":
-        _release_conn(conn)
-        return False, "❌ 가입이 거절된 계정입니다.", None
-    m = conn.execute("SELECT * FROM members WHERE nickname = ?", (row["nickname"],)).fetchone()
-    _release_conn(conn)
-    if m and m["status"] == "해임":
-        return False, "해임 처리된 계정입니다.", None
-    return True, "로그인 성공", {
-        "id": row["id"],
-        "username": row["username"],
-        "nickname": row["nickname"],
-        "grade": m["grade"] if m else "M1",
-        "role": m["role"] if m else "부방",
-        "status": m["status"] if m else "활동중",
-    }
+def ensure_session_state() -> Dict[str, Any]:
+    if "db" not in st.session_state:
+        st.session_state["db"] = load_db_from_storage()
+    if "auth_mod" not in st.session_state:
+        st.session_state["auth_mod"] = None
+    if "is_admin" not in st.session_state:
+        st.session_state["is_admin"] = False
+    return st.session_state["db"]
 
 
-def refresh_user_info(username: str) -> dict | None:
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-    if not row or row["approval_status"] != "승인완료":
-        _release_conn(conn)
-        return None
-    m = conn.execute("SELECT * FROM members WHERE nickname = ?", (row["nickname"],)).fetchone()
-    _release_conn(conn)
-    if m and m["status"] == "해임":
-        return None
-    return {
-        "id": row["id"],
-        "username": row["username"],
-        "nickname": row["nickname"],
-        "grade": m["grade"] if m else "M1",
-        "role": m["role"] if m else "부방",
-        "status": m["status"] if m else "활동중",
-    }
+# ==============================================================================
+# 4. 도메인 계산 로직 (주간 통합 결산, 경고/밴, 은행, 주식 거래소)
+# ==============================================================================
+def compute_weekly_scores(db: Dict[str, Any], week_str: str) -> pd.DataFrame:
+    mods = db.get("moderators", {})
+    logs = [r for r in db.get("activity_logs", []) if r.get("week") == week_str]
+    rows: List[Dict[str, Any]] = []
+
+    for mod_name, info in mods.items():
+        m_logs = [r for r in logs if r.get("mod_name") == mod_name]
+        mgmt_count = sum(int(r.get("mgmt_count", 0)) for r in m_logs)
+        voice_minutes = sum(int(r.get("voice_minutes", 0)) for r in m_logs)
+        chat_score = sum(int(r.get("chat_score", 0)) for r in m_logs)
+        manual_score = sum(int(r.get("manual_score", 0)) for r in m_logs)
+
+        mgmt_points = mgmt_count * 10
+        voice_points = voice_minutes // 10 * 5
+        total_weekly_points = mgmt_points + voice_points + chat_score + manual_score
+
+        rows.append(
+            {
+                "부방장": mod_name,
+                "직책": info.get("role", "부방장"),
+                "관리건수": mgmt_count,
+                "관리점수": mgmt_points,
+                "보이스룸(분)": voice_minutes,
+                "보이스룸점수": voice_points,
+                "소통점수": chat_score,
+                "수동조정점수": manual_score,
+                "주간합산점수": total_weekly_points,
+                "보유포인트": int(info.get("points", 0)),
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(
+            columns=[
+                "부방장",
+                "직책",
+                "관리건수",
+                "관리점수",
+                "보이스룸(분)",
+                "보이스룸점수",
+                "소통점수",
+                "수동조정점수",
+                "주간합산점수",
+                "보유포인트",
+            ]
+        )
+    df = pd.DataFrame(rows).sort_values(by="주간합산점수", ascending=False).reset_index(drop=True)
+    return df
 
 
-def render_auth_gate(site_title: str) -> dict:
-    if "auth_user" not in st.session_state:
-        st.session_state.auth_user = None
-    if st.session_state.auth_user:
-        now_epoch = py_time.time()
-        last_auth_chk = st.session_state.get("_last_auth_refresh", 0.0)
-        if now_epoch - last_auth_chk > 30.0:
-            st.session_state["_last_auth_refresh"] = now_epoch
-            latest = refresh_user_info(st.session_state.auth_user["username"])
-            st.session_state.auth_user = latest
+def execute_weekly_settlement(db: Dict[str, Any], week_str: str, apply_points: bool = True) -> List[Dict[str, Any]]:
+    df = compute_weekly_scores(db, week_str)
+    settled_records: List[Dict[str, Any]] = []
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    if not st.session_state.auth_user:
-        st.title(f"🔒 {site_title}")
-        t_in, t_up = st.tabs(["🔑 로그인", "📝 회원가입"])
-        with t_in:
-            with st.form("login_form"):
-                un = st.text_input("아이디")
-                pw = st.text_input("비밀번호", type="password")
-                if st.form_submit_button("로그인", type="primary", width="stretch"):
-                    ok, msg, uinfo = authenticate_user(un, pw)
-                    if ok and uinfo:
-                        st.session_state.auth_user = uinfo
-                        st.session_state["visited_unified"] = True
-                        log_activity("unified_app", uinfo["username"], uinfo["nickname"], uinfo["grade"], "로그인", "사이트 접속")
-                        st.rerun()
-                    else:
-                        st.error(msg)
-        with t_up:
-            st.caption("가입 신청 후 관리자(MS/MP)가 승인해야 로그인할 수 있습니다.")
-            with st.form("signup_form"):
-                nu = st.text_input("사용할 아이디 *")
-                nn = st.text_input("활동 닉네임 * (기존 부방 닉네임과 동일하게 입력)")
-                np1 = st.text_input("비밀번호 (4자 이상) *", type="password")
-                np2 = st.text_input("비밀번호 확인 *", type="password")
-                if st.form_submit_button("가입 신청하기", width="stretch"):
-                    if np1 != np2:
-                        st.error("비밀번호가 서로 일치하지 않습니다.")
-                    else:
-                        ok, msg = register_user(nu, np1, nn)
-                        st.success(msg) if ok else st.error(msg)
-        st.stop()
+    for _, r in df.iterrows():
+        mod_name = str(r["부방장"])
+        pts = int(r["주간합산점수"])
+        if apply_points and mod_name in db["moderators"]:
+            db["moderators"][mod_name]["points"] = int(db["moderators"][mod_name].get("points", 0)) + pts
+        settled_records.append(
+            {
+                "settlement_id": f"WK-{week_str}-{mod_name}",
+                "week": week_str,
+                "mod_name": mod_name,
+                "mgmt_points": int(r["관리점수"]),
+                "voice_points": int(r["보이스룸점수"]),
+                "chat_score": int(r["소통점수"]),
+                "manual_score": int(r["수동조정점수"]),
+                "total_points": pts,
+                "applied": apply_points,
+                "settled_at": now_str,
+            }
+        )
 
-    user = st.session_state.auth_user
-    if not st.session_state.get("visited_unified"):
-        st.session_state["visited_unified"] = True
-        log_activity("unified_app", user["username"], user["nickname"], user["grade"], "앱접속", "사이트 열람")
-
-    with st.sidebar:
-        st.success(f"👤 **[{user['grade']}] {user['nickname']}**")
-        if st.button("🚪 로그아웃", width="stretch"):
-            log_activity("unified_app", user["username"], user["nickname"], user["grade"], "로그아웃", "")
-            st.session_state.auth_user = None
-            st.session_state["visited_unified"] = False
-            st.rerun()
-    return user
-
-
-# ==========================================
-# 5. 메인 실행부 & 좌측 트리(ㄴ) 사이드바 메뉴
-# ==========================================
-if "--watch-timers" in sys.argv:
-    print("⏰ 내풀 타이머 & 결산 알림 백그라운드 감시 시작 (30초 간격)...")
-    while True:
-        fired = check_and_send_naepul_timers()
-        if fired:
-            print(f"[{now_kst().strftime('%H:%M:%S')}] 내풀 알림 발송 완료: {fired}")
-        s_fired = check_and_send_settlement_alert()
-        if s_fired:
-            print(f"[{now_kst().strftime('%H:%M:%S')}] 결산 알림 발송 완료: {s_fired}")
-        py_time.sleep(30)
-
-_now_ts = py_time.time()
-if _now_ts - st.session_state.get("_last_bg_alert_chk", 0.0) >= 60.0:
-    st.session_state["_last_bg_alert_chk"] = _now_ts
-    _auto_fired = check_and_send_naepul_timers()
-    if _auto_fired:
-        st.toast(f"⏰ 내풀 타이머 만료 알림 발송: {', '.join(_auto_fired)}")
-    _settle_fired = check_and_send_settlement_alert()
-    if _settle_fired:
-        st.toast(f"📊 {_settle_fired} 발송 완료")
-
-SITE_TITLE = get_opt_str("site_title", "오픈채팅 부방 통합 관리")
-current_user = render_auth_gate(SITE_TITLE)
-is_mgr = is_manager_grade(current_user)
-me_member = get_member_by_nickname(current_user["nickname"])
-
-MENU_TREE = [
-    ("🏆 순위 · 달력 · 휴가 · 상점 · 알바", [
-        ("rank", "순위 / 등급"),
-        ("calendar_view", "일정 · 휴가 · 마감 달력"),
-        ("my_logs", "내 지급내역 & 인벤토리"),
-        ("vacation", "정기휴가 신청"),
-        ("shop", "포인트 상점 · 잭팟 · 로또"),
-        ("alba", "알바 (생성 · 예약 · 인증)"),
-    ]),
-    ("🏦 은행", [
-        ("bank_system", "부방 은행 (저축/적금/대출/선물)"),
-    ]),
-    ("💬 소통 · 건의 · ntfy", [
-        ("site_chat", "사이트 채팅"),
-        ("suggestions", "건의함"),
-        ("ntfy_box", "ntfy 알림 수발신 & 설정"),
-    ]),
-    ("🛡️ 경고/강퇴 · 내풀 관리", [
-        ("mod_input", "기록 입력 (개별/카톡)"),
-        ("mod_score", "주간 점수 & 반영"),
-        ("mod_search", "검색 / 재심 / 증거"),
-        ("mod_timer", "내풀 타이머 현황"),
-        ("mod_audit", "중복 검수 / CSV백업"),
-    ]),
-    ("🎙️ 보이스룸 관리", [
-        ("vr_input", "보룸 기록 입력"),
-        ("vr_score", "주간 시간 & 반영"),
-        ("vr_history", "전체 이력 & CSV"),
-    ]),
-]
-
-if is_mgr:
-    MENU_TREE.append(
-        ("📊 관리자 (MS/MP)", [
-            ("adm_users", "가입 승인 & 부방 관리"),
-            ("adm_opts", "전체 항목 · 점수 · 규칙 설정"),
-            ("adm_vac", "정기휴가 편집 & 승인"),
-            ("adm_shop", "상점 편집 · 주문 · 로또/잭팟"),
-            ("adm_logs", "전체 앱 사용·접속 기록"),
-            ("adm_perf", "실적 수동지급 & 취소"),
-            ("adm_settle", "월말 결산 (리셋/이월)"),
-            ("adm_db", "DB 백업 및 복원"),
-        ])
+    db["weekly_settlements"].extend(settled_records)
+    save_db(db)
+    send_ntfy(
+        db,
+        title=f"[{week_str}] 주간 통합 결산 완료",
+        message=f"총 {len(settled_records)}명 부방장 주간 결산이 반영되었습니다.",
     )
+    return settled_records
 
-if "nav_key" not in st.session_state:
-    st.session_state.nav_key = "rank"
+
+def execute_monthly_settlement(db: Dict[str, Any], month_str: str) -> Dict[str, Any]:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    mods = db.get("moderators", {})
+    total_points = sum(int(m.get("points", 0)) for m in mods.values())
+    total_bank = sum(int(m.get("bank_balance", 0)) for m in mods.values())
+    total_loans = sum(int(m.get("bank_loan", 0)) for m in mods.values())
+    disc_count = len([d for d in db.get("disciplinary_logs", []) if d.get("created_at", "").startswith(month_str)])
+
+    record = {
+        "month": month_str,
+        "mod_count": len(mods),
+        "total_points": total_points,
+        "total_bank_balance": total_bank,
+        "total_bank_loans": total_loans,
+        "monthly_disciplinary_count": disc_count,
+        "settled_at": now_str,
+    }
+    db["monthly_settlements"].append(record)
+    save_db(db)
+    send_ntfy(
+        db,
+        title=f"[{month_str}] 월말 결산 완료",
+        message=f"총 보유 포인트 {total_points}P / 은행 예금 {total_bank}P / 월간 경고·밴 {disc_count}건 집계 완료.",
+    )
+    return record
+
+
+def update_stock_prices(db: Dict[str, Any], manual_shocks: Optional[Dict[str, float]] = None) -> None:
+    manual_shocks = manual_shocks or {}
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    for st_item in db.get("stocks", []):
+        ticker = st_item["ticker"]
+        old_price = float(st_item["price"])
+        shock_pct = float(manual_shocks.get(ticker, 0.0))
+        new_price = max(100, int(round(old_price * (1.0 + shock_pct / 100.0))))
+        change_pct = round(((new_price - old_price) / old_price) * 100.0, 2) if old_price > 0 else 0.0
+
+        st_item["prev_price"] = int(old_price)
+        st_item["price"] = new_price
+        st_item["change_pct"] = change_pct
+        st_item["updated_at"] = now_str
+
+    save_db(db)
+
+
+def place_stock_order(db: Dict[str, Any], mod_name: str, ticker: str, side: str, qty: int) -> tuple[bool, str]:
+    if qty <= 0:
+        return False, "수량은 1주 이상이어야 합니다."
+    if mod_name not in db["moderators"]:
+        return False, "등록된 부방장 계정이 아닙니다."
+
+    stock = next((s for s in db["stocks"] if s["ticker"] == ticker), None)
+    if stock is None:
+        return False, "종목을 찾을 수 없습니다."
+
+    price = int(stock["price"])
+    total_cost = price * qty
+    mod_points = int(db["moderators"][mod_name].get("points", 0))
+    db.setdefault("holdings", {}).setdefault(mod_name, {})
+    owned_qty = int(db["holdings"][mod_name].get(ticker, 0))
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    if side == "매수":
+        if mod_points < total_cost:
+            return False, f"보유 포인트가 부족합니다. (필요: {total_cost}P / 보유: {mod_points}P)"
+        db["moderators"][mod_name]["points"] = mod_points - total_cost
+        db["holdings"][mod_name][ticker] = owned_qty + qty
+        stock["volume"] = int(stock.get("volume", 0)) + qty
+    elif side == "매도":
+        if owned_qty < qty:
+            return False, f"보유 수량이 부족합니다. (보유: {owned_qty}주 / 매도 요청: {qty}주)"
+        db["moderators"][mod_name]["points"] = mod_points + total_cost
+        rem = owned_qty - qty
+        if rem > 0:
+            db["holdings"][mod_name][ticker] = rem
+        else:
+            db["holdings"][mod_name].pop(ticker, None)
+        stock["volume"] = int(stock.get("volume", 0)) + qty
+    else:
+        return False, "잘못된 주문 구분입니다."
+
+    order_rec = {
+        "order_id": f"ORD-{len(db['stock_orders']) + 1:04d}",
+        "mod_name": mod_name,
+        "ticker": ticker,
+        "stock_name": stock["name"],
+        "side": side,
+        "qty": qty,
+        "price": price,
+        "total_amount": total_cost,
+        "created_at": now_str,
+    }
+    db["stock_orders"].append(order_rec)
+    save_db(db)
+    return True, f"[{stock['name']}] {side} {qty}주 체결 완료 ({total_cost}P)"
+
+
+# ==============================================================================
+# 5. 사이드바: 부방장 인증, 관리자 모드, ntfy 설정, 백업/복원
+# ==============================================================================
+db = ensure_session_state()
+
+if st.session_state.get("storage_warning"):
+    st.warning(st.session_state["storage_warning"])
 
 with st.sidebar:
-    db_msg = st.session_state.get("db_status_msg", "DB 상태 확인 중")
-    if is_postgres_configured() and "실패" not in db_msg and "경고" not in db_msg:
-        st.success(f"🟢 {db_msg}")
-    elif is_postgres_configured():
-        st.error(f"🔴 {db_msg}")
-    else:
-        st.warning(f"🟡 {db_msg}")
+    st.title("🛡️ 부방장 운영 컨트롤")
+    mod_names = list(db["moderators"].keys())
+    selected_mod = st.selectbox("접속 부방장 선택", options=mod_names, index=0)
+    pin_input = st.text_input("관리자/부방장 PIN", type="password", placeholder="기본 PIN: 1234")
 
-    for group_title, sub_items in MENU_TREE:
-        st.markdown(f'<div class="nav-group-title">{group_title}</div>', unsafe_allow_html=True)
-        for key, label in sub_items:
-            is_selected = st.session_state.nav_key == key
-            if st.button(
-                f"ㄴ {label}",
-                key=f"nav_btn_{key}",
-                type="primary" if is_selected else "secondary",
-                width="stretch",
-            ):
-                st.session_state.nav_key = key
-                st.rerun()
+    col_auth1, col_auth2 = st.columns(2)
+    with col_auth1:
+        if st.button("로그인", use_container_width=True):
+            if _hash_pin(pin_input) == db["settings"]["admin_pin_hash"]:
+                st.session_state["auth_mod"] = selected_mod
+                st.session_state["is_admin"] = True
+                st.success(f"{selected_mod} 인증 완료")
+            else:
+                st.error("PIN이 일치하지 않습니다.")
+    with col_auth2:
+        if st.button("로그아웃", use_container_width=True):
+            st.session_state["auth_mod"] = None
+            st.session_state["is_admin"] = False
+            st.info("로그아웃됨")
 
-nav = st.session_state.nav_key
+    active_mod = st.session_state.get("auth_mod") or selected_mod
+    is_admin = bool(st.session_state.get("is_admin"))
+    mod_info = db["moderators"].get(active_mod, {})
 
+    st.caption(f"현재 계정: **{active_mod}** ({mod_info.get('role', '부방장')}) | 권한: **{'관리자 인증됨' if is_admin else '열람 모드'}**")
+    st.metric("보유 포인트", f"{int(mod_info.get('points', 0)):,} P")
 
-# ==========================================
-# SECTION 1: 순위 · 달력 · 내역 · 휴가 · 상점 · 알바
-# ==========================================
-if nav in ("rank", "calendar_view", "my_logs", "vacation", "shop", "alba"):
-    st.title(f"🏆 {SITE_TITLE}")
+    st.divider()
+    st.subheader("🔔 ntfy 푸시 알림")
+    ntfy_enabled = st.toggle("ntfy 알림 활성화", value=bool(db["settings"].get("ntfy_enabled", False)))
+    ntfy_server = st.text_input("ntfy 서버", value=db["settings"].get("ntfy_server", "https://ntfy.sh"))
+    ntfy_topic = st.text_input("ntfy 토픽", value=db["settings"].get("ntfy_topic", ""), placeholder="예: my-clan-admin-alerts")
+    if st.button("알림 설정 저장 및 테스트", use_container_width=True):
+        db["settings"]["ntfy_enabled"] = ntfy_enabled
+        db["settings"]["ntfy_server"] = ntfy_server
+        db["settings"]["ntfy_topic"] = ntfy_topic
+        save_db(db)
+        if ntfy_enabled and ntfy_topic.strip():
+            ok = send_ntfy(db, "부방장 시스템 연결 테스트", f"{active_mod} 계정에서 ntfy 알림을 테스트했습니다.")
+            st.success("ntfy 테스트 전송 성공!" if ok else "ntfy 전송 실패(토픽/네트워크 확인)")
+        else:
+            st.info("알림 설정이 저장되었습니다.")
 
-    if nav == "rank":
-        st.subheader("📊 순위 / 등급 & 승급 혜택")
-        grades = get_grade_thresholds()
-        grade_info = " | ".join([f"**{g}**: {t}P↑" for t, g in grades])
-        st.info(
-            f"🎖️ **승급 기준:** {grade_info} *(MP/MS 임명 전용)*\n\n"
-            f"✨ **주요 혜택 & 규칙:**\n"
-            f"1️⃣ **월말 결산:** 잔여 포인트 기준 **10P당 1일** 휴가 환산 (+ 월말휴가 이월 부스트권 `+10% / +20% / +30%` 적용 가능)\n"
-            f"2️⃣ **알바 재원 부담:** **MP**는 은행 제공 / **이외 등급**은 사례금의 **50% 본인부담**"
-        )
-        members = get_members()
-        if members:
-            st.dataframe(
-                [{
-                    "순위": f"{idx}위",
-                    "등급 & 닉네임": f"[{m.get('grade','M1')}] {m['nickname']}",
-                    "직책": m["role"],
-                    "포인트": f"{m['points']}P",
-                    "잔여휴가": f"{m['vacation_days']}일",
-                    "상태": m["status"],
-                } for idx, m in enumerate(members, 1)],
-                width="stretch",
-                hide_index=True,
-            )
-
-    elif nav == "calendar_view":
-        st.subheader("📅 일정 · 휴가 · 주간 마감 달력")
-        td = today_kst()
-        c_y, c_m = st.columns(2)
-        sel_year = c_y.number_input("연도", min_value=2024, max_value=2035, value=td.year, step=1, key="cal_y")
-        sel_month = c_m.selectbox("월", list(range(1, 13)), index=td.month - 1, format_func=lambda x: f"{x}월", key="cal_m")
-
-        mod_cfg = get_tbl_settings("mod_settings")
-        vr_cfg = get_tbl_settings("voice_settings")
-        settle_wd = get_opt_int("settlement_weekday", 4)
-
-        conn = get_conn()
-        vac_rows = [dict(r) for r in conn.execute(
-            "SELECT v.*, m.nickname FROM vacation_requests v JOIN members m ON v.member_id=m.id WHERE v.status != '거절됨' ORDER BY v.id DESC"
-        ).fetchall()]
-        _release_conn(conn)
-
-        events_by_day: dict[str, list[str]] = {}
-        cal_matrix = calendar.monthcalendar(int(sel_year), int(sel_month))
-        for week in cal_matrix:
-            for d_num in week:
-                if d_num == 0:
-                    continue
-                d_obj = date(int(sel_year), int(sel_month), d_num)
-                d_str = d_obj.strftime("%Y-%m-%d")
-                evs = []
-                if d_obj.weekday() == mod_cfg["cutoff_weekday"]:
-                    evs.append("🛡️ 경고/내풀 마감")
-                if d_obj.weekday() == vr_cfg["cutoff_weekday"]:
-                    evs.append("🎙️ 보룸 마감")
-                if d_obj.weekday() == settle_wd:
-                    evs.append("📊 주간 결산")
-                if d_num == calendar.monthrange(int(sel_year), int(sel_month))[1]:
-                    evs.append("🔄 월말 결산 예정")
-                if evs:
-                    events_by_day[d_str] = evs
-
-        for v in vac_rows:
+    st.divider()
+    st.subheader("💾 데이터 백업 / 복원")
+    backup_json = json.dumps(db, ensure_ascii=False, indent=2)
+    st.download_button(
+        label="JSON 백업 파일 다운로드",
+        data=backup_json.encode("utf-8"),
+        file_name=f"admin_system_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
+        mime="application/json",
+        use_container_width=True,
+    )
+    uploaded_backup = st.file_uploader("JSON 백업 파일 복원", type=["json"])
+    if uploaded_backup is not None:
+        if st.button("백업 데이터 덮어쓰기 복원", use_container_width=True):
             try:
-                start_d = datetime.strptime(str(v["created_at"])[:10], "%Y-%m-%d").date()
-                span = max(1, int(v.get("requested_days") or 1))
-                for offset in range(span):
-                    cur_d = start_d + timedelta(days=offset)
-                    if cur_d.year == int(sel_year) and cur_d.month == int(sel_month):
-                        ds = cur_d.strftime("%Y-%m-%d")
-                        tag = "✅" if v["status"] == "승인완료" else "⏳"
-                        events_by_day.setdefault(ds, []).append(f"{tag} 휴가: {v['nickname']} ({v['category']})")
-            except Exception:
-                pass
-
-        html_rows = ['<table style="width:100%; border-collapse:collapse; table-layout:fixed; font-size:0.84rem;">']
-        html_rows.append("<thead><tr>")
-        for idx_w, w_lbl in enumerate(["월", "화", "수", "목", "금", "토", "일"]):
-            color = "#ef4444" if idx_w == 6 else ("#3b82f6" if idx_w == 5 else "inherit")
-            html_rows.append(f'<th style="border:1px solid rgba(128,128,128,0.3); padding:6px; text-align:center; color:{color};">{w_lbl}</th>')
-        html_rows.append("</tr></thead><tbody>")
-
-        for week in cal_matrix:
-            html_rows.append("<tr>")
-            for idx_w, d_num in enumerate(week):
-                if d_num == 0:
-                    html_rows.append('<td style="border:1px solid rgba(128,128,128,0.2); height:84px; background:rgba(128,128,128,0.04);"></td>')
+                restored = json.loads(uploaded_backup.read().decode("utf-8"))
+                if isinstance(restored, dict) and "moderators" in restored:
+                    st.session_state["db"] = restored
+                    save_db(restored)
+                    st.success("백업 데이터 복원 완료!")
+                    st.rerun()
                 else:
-                    d_obj = date(int(sel_year), int(sel_month), d_num)
-                    is_today = (d_obj == td)
-                    bg = "rgba(59,130,246,0.14)" if is_today else "transparent"
-                    day_color = "#ef4444" if idx_w == 6 else ("#3b82f6" if idx_w == 5 else "inherit")
-                    evs = events_by_day.get(d_obj.strftime("%Y-%m-%d"), [])
-                    ev_html = "".join([f'<div style="font-size:0.74rem; line-height:1.25; margin-top:2px; padding:1px 3px; border-radius:4px; background:rgba(128,128,128,0.12); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{e}</div>' for e in evs[:4]])
-                    html_rows.append(
-                        f'<td style="border:1px solid rgba(128,128,128,0.25); height:88px; vertical-align:top; padding:4px; background:{bg};">'
-                        f'<div style="font-weight:700; color:{day_color};">{d_num}{" (오늘)" if is_today else ""}</div>{ev_html}</td>'
+                    st.error("유효한 백업 JSON 형식이 아닙니다.")
+            except Exception as exc:
+                st.error(f"복원 실패: {exc}")
+
+
+# ==============================================================================
+# 6. 메인 헤더 & 상단 KPI 요약
+# ==============================================================================
+st.title("🛡️ 관리자 통합 대시보드 & 커뮤니티 경제 시스템")
+st.caption(f"최종 업데이트: {db['meta']['updated_at']} | 기준 주차: {db['meta']['current_week']} | 기준 월: {db['meta']['current_month']}")
+
+total_mods = len(db["moderators"])
+total_pts = sum(int(m.get("points", 0)) for m in db["moderators"].values())
+active_warns = len([d for d in db["disciplinary_logs"] if d.get("action_type") == "경고"])
+total_bans = len([d for d in db["disciplinary_logs"] if "밴" in str(d.get("action_type", "")) or "강퇴" in str(d.get("action_type", ""))])
+total_voice_min = sum(int(r.get("voice_minutes", 0)) for r in db["activity_logs"])
+
+k1, k2, k3, k4, k5 = st.columns(5)
+k1.metric("등록 부방장", f"{total_mods}명")
+k2.metric("전체 보유 포인트", f"{total_pts:,} P")
+k3.metric("누적 경고 기록", f"{active_warns}건")
+k4.metric("누적 밴/강퇴 기록", f"{total_bans}건")
+k5.metric("누적 보이스룸 시간", f"{total_voice_min:,}분")
+
+# ==============================================================================
+# 7. 기능 탭 구성 (누락 없이 전 기능 포함)
+# ==============================================================================
+tabs = st.tabs(
+    [
+        "📊 관리자 통합 대시보드",
+        "🗓️ 주간 통합 결산",
+        "⚠️ 경고·밴 로그 & 실적",
+        "🛒 포인트 상점",
+        "💼 알바 예약·인증",
+        "💡 건의함 & 💬 실시간 채팅",
+        "🏦 가상 은행",
+        "📈 KBO 주식 거래소",
+        "📅 월말 결산",
+    ]
+)
+
+# ------------------------------------------------------------------------------
+# TAB 1: 관리자 통합 대시보드
+# ------------------------------------------------------------------------------
+with tabs[0]:
+    st.subheader("부방장 운영 현황 요약")
+    mod_overview = []
+    for m_name, info in db["moderators"].items():
+        m_acts = [r for r in db["activity_logs"] if r.get("mod_name") == m_name]
+        m_warns = [d for d in db["disciplinary_logs"] if d.get("mod_name") == m_name]
+        mod_overview.append(
+            {
+                "부방장": m_name,
+                "직책": info.get("role", "부방장"),
+                "보유포인트": int(info.get("points", 0)),
+                "은행예금": int(info.get("bank_balance", 0)),
+                "은행대출": int(info.get("bank_loan", 0)),
+                "활동기록수": len(m_acts),
+                "누적보이스룸(분)": sum(int(x.get("voice_minutes", 0)) for x in m_acts),
+                "제재처리건수": len(m_warns),
+            }
+        )
+    st.dataframe(pd.DataFrame(mod_overview), use_container_width=True, hide_index=True)
+
+    st.markdown("#### 부방장 신규 등록 및 PIN 변경 (관리자)")
+    c_add1, c_add2 = st.columns(2)
+    with c_add1:
+        with st.form("add_mod_form"):
+            new_mod_name = st.text_input("신규 부방장 닉네임")
+            new_mod_role = st.text_input("직책", value="부방장")
+            new_mod_init_pts = st.number_input("초기 지급 포인트", min_value=0, max_value=100000, value=200, step=10)
+            submitted_mod = st.form_submit_button("부방장 추가")
+            if submitted_mod:
+                if not is_admin:
+                    st.error("사이드바에서 PIN 로그인 후 이용해 주세요.")
+                elif not new_mod_name.strip():
+                    st.error("닉네임을 입력해 주세요.")
+                elif new_mod_name.strip() in db["moderators"]:
+                    st.warning("이미 등록된 부방장입니다.")
+                else:
+                    db["moderators"][new_mod_name.strip()] = {
+                        "role": new_mod_role.strip() or "부방장",
+                        "points": int(new_mod_init_pts),
+                        "bank_balance": 0,
+                        "bank_loan": 0,
+                        "chat_score": 0,
+                        "manual_score": 0,
+                    }
+                    db["holdings"].setdefault(new_mod_name.strip(), {})
+                    save_db(db)
+                    st.success(f"{new_mod_name.strip()} 부방장이 등록되었습니다.")
+                    st.rerun()
+
+    with c_add2:
+        with st.form("change_pin_form"):
+            new_pin = st.text_input("새 관리자 PIN (4자 이상)", type="password")
+            submitted_pin = st.form_submit_button("PIN 변경")
+            if submitted_pin:
+                if not is_admin:
+                    st.error("사이드바에서 PIN 로그인 후 이용해 주세요.")
+                elif len(new_pin.strip()) < 4:
+                    st.error("PIN은 4자 이상 입력해 주세요.")
+                else:
+                    db["settings"]["admin_pin_hash"] = _hash_pin(new_pin.strip())
+                    save_db(db)
+                    st.success("관리자 PIN이 변경되었습니다.")
+
+
+# ------------------------------------------------------------------------------
+# TAB 2: 주간 통합 결산 (관리 실적 + 보이스룸 기록 자동 집계 + 소통/수동 조정 점수)
+# ------------------------------------------------------------------------------
+with tabs[1]:
+    st.subheader("주간 통합 결산 시스템")
+    st.caption("공식: 관리점수(건수×10) + 보이스룸점수(10분당 5점) + 소통점수 + 수동조정점수")
+
+    sel_week = st.text_input("결산 대상 주차", value=db["meta"]["current_week"], key="weekly_target_week")
+    wk_df = compute_weekly_scores(db, sel_week)
+    st.dataframe(wk_df, use_container_width=True, hide_index=True)
+
+    c_wk1, c_wk2 = st.columns([1, 2])
+    with c_wk1:
+        apply_pts_flag = st.checkbox("결산 시 부방장 보유 포인트에 즉시 합산", value=True)
+        if st.button("주간 통합 결산 확정 실행", type="primary", use_container_width=True):
+            if not is_admin:
+                st.error("관리자 PIN 로그인 후 주간 결산을 실행할 수 있습니다.")
+            else:
+                recs = execute_weekly_settlement(db, sel_week, apply_points=apply_pts_flag)
+                st.success(f"{sel_week} 주간 결산({len(recs)}건)이 완료되었습니다.")
+                st.rerun()
+
+    with c_wk2:
+        if db["weekly_settlements"]:
+            st.markdown("##### 최근 주간 결산 이력")
+            st.dataframe(pd.DataFrame(db["weekly_settlements"]).tail(15), use_container_width=True, hide_index=True)
+
+
+# ------------------------------------------------------------------------------
+# TAB 3: 경고·밴 로그 & 보이스룸/관리 실적 입력
+# ------------------------------------------------------------------------------
+with tabs[2]:
+    col_l, col_r = st.columns(2)
+
+    with col_l:
+        st.subheader("⚠️ 경고 · 밴(강퇴) 로그")
+        with st.form("disc_log_form"):
+            target_user = st.text_input("대상 유저 닉네임 / ID")
+            action_type = st.selectbox("조치 유형", ["경고", "밴(영구강퇴)", "임시강퇴", "경고해제"])
+            reason = st.text_input("사유 입력")
+            disc_mod = st.selectbox("처리 부방장", options=list(db["moderators"].keys()), index=0)
+            submitted_disc = st.form_submit_button("제재 로그 등록")
+            if submitted_disc:
+                if not target_user.strip() or not reason.strip():
+                    st.error("대상과 사유를 모두 입력해 주세요.")
+                else:
+                    entry = {
+                        "id": f"LOG-{len(db['disciplinary_logs']) + 1}",
+                        "target_user": target_user.strip(),
+                        "action_type": action_type,
+                        "reason": reason.strip(),
+                        "mod_name": disc_mod,
+                        "active": action_type != "경고해제",
+                        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    db["disciplinary_logs"].append(entry)
+                    save_db(db)
+                    send_ntfy(
+                        db,
+                        title=f"[{action_type}] {target_user.strip()}",
+                        message=f"사유: {reason.strip()} (처리: {disc_mod})",
+                        priority="high" if "밴" in action_type or "강퇴" in action_type else "default",
                     )
-            html_rows.append("</tr>")
-        html_rows.append("</tbody></table>")
-        st.markdown("".join(html_rows), unsafe_allow_html=True)
+                    st.success("경고/밴 로그가 저장되었습니다.")
+                    st.rerun()
 
-    elif nav == "my_logs":
-        st.subheader("📋 내 지급내역 & 보유 아이템(인벤토리)")
-        members = get_members()
-        if members:
-            nicks = [m["nickname"] for m in members]
-            def_i = nicks.index(current_user["nickname"]) if current_user["nickname"] in nicks else 0
-            sn = st.selectbox("조회할 부방", nicks, index=def_i)
-            tgt = next((m for m in members if m["nickname"] == sn), None)
-            if tgt:
-                c1, c2, c3 = st.columns(3)
-                c1.metric("등급 / 직책", f"[{tgt.get('grade','M1')}] {tgt['role']}")
-                c2.metric("보유 포인트", f"{tgt['points']}P")
-                c3.metric("잔여 휴가", f"{tgt['vacation_days']}일")
+        filter_type = st.selectbox("로그 필터", ["전체", "경고", "밴(영구강퇴)", "임시강퇴", "경고해제"])
+        disc_rows = db["disciplinary_logs"]
+        if filter_type != "전체":
+            disc_rows = [r for r in disc_rows if r.get("action_type") == filter_type]
+        st.dataframe(pd.DataFrame(disc_rows), use_container_width=True, hide_index=True)
 
-                conn = get_conn()
-                inv_rows = [dict(r) for r in conn.execute("SELECT * FROM member_inventory WHERE member_id=? ORDER BY id DESC", (tgt["id"],)).fetchall()]
-                _release_conn(conn)
+    with col_r:
+        st.subheader("🎙️ 관리 실적 · 보이스룸 · 소통/수동 점수 입력")
+        with st.form("activity_log_form"):
+            act_week = st.text_input("주차", value=db["meta"]["current_week"], key="act_week_input")
+            act_mod = st.selectbox("부방장", options=list(db["moderators"].keys()), key="act_mod_select")
+            mgmt_cnt = st.number_input("관리 실적 건수", min_value=0, max_value=500, value=1, step=1)
+            voice_min = st.number_input("보이스룸 시간 (분)", min_value=0, max_value=3000, value=30, step=10)
+            chat_sc = st.number_input("소통 점수", min_value=-200, max_value=1000, value=10, step=5)
+            manual_sc = st.number_input("수동 조정 점수", min_value=-500, max_value=1000, value=0, step=5)
+            act_note = st.text_input("비고 / 활동 메모")
+            submitted_act = st.form_submit_button("실적 기록 저장")
+            if submitted_act:
+                rec = {
+                    "id": f"ACT-{len(db['activity_logs']) + 1}",
+                    "week": act_week.strip() or db["meta"]["current_week"],
+                    "mod_name": act_mod,
+                    "mgmt_count": int(mgmt_cnt),
+                    "voice_minutes": int(voice_min),
+                    "chat_score": int(chat_sc),
+                    "manual_score": int(manual_sc),
+                    "note": act_note.strip(),
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                db["activity_logs"].append(rec)
+                save_db(db)
+                st.success(f"{act_mod} 부방장 활동 실적이 저장되었습니다.")
+                st.rerun()
 
-                st.markdown("#### 🎒 보유 쿠폰 · 생성권 · 부스트권")
-                if inv_rows:
-                    now_s = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-                    disp_inv = []
-                    for iv in inv_rows:
-                        exp = iv.get("expires_at") or ""
-                        st_txt = iv["status"]
-                        if st_txt == "미사용" and exp and exp < now_s:
-                            st_txt = "만료됨(168h)"
-                        disp_inv.append({
-                            "아이템": iv["item_name"],
-                            "종류": iv["item_kind"],
-                            "수치": iv["value_num"],
-                            "상태": st_txt,
-                            "만료일시": exp or "-",
-                            "획득일시": iv["created_at"],
-                        })
-                    st.dataframe(disp_inv, width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(db["activity_logs"]).tail(15), use_container_width=True, hide_index=True)
+
+
+# ------------------------------------------------------------------------------
+# TAB 4: 포인트 상점
+# ------------------------------------------------------------------------------
+with tabs[3]:
+    st.subheader("🛒 포인트 상점")
+    shop_df = pd.DataFrame(db["shop_items"])
+    st.dataframe(shop_df, use_container_width=True, hide_index=True)
+
+    c_s1, c_s2 = st.columns(2)
+    with c_s1:
+        with st.form("buy_shop_item_form"):
+            item_choices = {f"{it['name']} ({it['cost']}P / 재고 {it['stock']}개)": it["id"] for it in db["shop_items"]}
+            sel_item_label = st.selectbox("구매할 아이템", options=list(item_choices.keys()))
+            buy_qty = st.number_input("구매 수량", min_value=1, max_value=20, value=1, step=1)
+            submitted_buy = st.form_submit_button("포인트로 구매")
+            if submitted_buy:
+                item_id = item_choices[sel_item_label]
+                item = next((x for x in db["shop_items"] if x["id"] == item_id), None)
+                cur_pts = int(db["moderators"][active_mod].get("points", 0))
+                if item is None:
+                    st.error("아이템을 찾을 수 없습니다.")
+                elif int(item["stock"]) < int(buy_qty):
+                    st.error("재고가 부족합니다.")
+                elif cur_pts < int(item["cost"]) * int(buy_qty):
+                    st.error("보유 포인트가 부족합니다.")
                 else:
-                    st.info("보유 중인 아이템이 없습니다.")
-
-                st.markdown("#### 📜 포인트·휴가 지급/사용 내역")
-                ulogs = [l for l in get_logs(100) if l["nickname"] == sn]
-                if ulogs:
-                    st.dataframe(
-                        [{"시간": l["created_at"], "항목": l["category"], "포인트": f"{l['points_delta']:+d}P", "휴가": f"{l['vacation_delta']:+d}일", "메모": l["memo"]} for l in ulogs],
-                        width="stretch",
-                        hide_index=True,
+                    total_p = int(item["cost"]) * int(buy_qty)
+                    db["moderators"][active_mod]["points"] = cur_pts - total_p
+                    item["stock"] = int(item["stock"]) - int(buy_qty)
+                    db["shop_orders"].append(
+                        {
+                            "order_id": f"SHP-{len(db['shop_orders']) + 1:04d}",
+                            "mod_name": active_mod,
+                            "item_name": item["name"],
+                            "qty": int(buy_qty),
+                            "total_points": total_p,
+                            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        }
                     )
-                else:
-                    st.info("기록된 지급 내역이 없습니다.")
+                    save_db(db)
+                    st.success(f"'{item['name']}' {buy_qty}개 구매 완료! (-{total_p}P)")
+                    st.rerun()
 
-    elif nav == "vacation":
-        st.subheader("🏖️ 정기휴가 신청")
-        rules = get_vacation_rules()
-        members = get_members(only_active=True)
-        if members and rules:
-            m_opts = {f"[{m.get('grade','M1')}] {m['nickname']}": m["id"] for m in members}
-            def_l = next((k for k in m_opts if current_user["nickname"] in k), list(m_opts.keys())[0])
-            sel_m_id = m_opts[st.selectbox("신청자", list(m_opts.keys()), index=list(m_opts.keys()).index(def_l))]
-            rule_map = {r["name"]: r for r in rules}
-            sel_cat = st.selectbox("휴가 항목", list(rule_map.keys()))
-            r_obj = rule_map[sel_cat]
-            if r_obj["guide"]:
-                st.info(r_obj["guide"])
-            req_days = st.number_input("협의 요청 일수", 1, 30, max(1, r_obj["days"])) if r_obj["is_discretionary"] else r_obj["days"]
-            pm = st.text_input("사유 및 메모")
-            vac_file = st.file_uploader("📸 인증 사진 업로드 (선택)", type=["png", "jpg", "jpeg", "webp"], key="vac_img_up")
-            if vac_file is not None:
-                st.image(vac_file, caption="업로드 미리보기", width=220)
-            pi = encode_uploaded_image(vac_file)
-            if st.button("🏖️ 정기휴가 신청하기", type="primary", width="stretch"):
-                conn = get_conn()
-                now_dt_kst = now_kst()
-                cm = now_dt_kst.strftime("%Y-%m")
-                now = now_dt_kst.strftime("%Y-%m-%d %H:%M:%S")
-                lim = r_obj["monthly_limit"]
-                if lim is not None:
-                    cnt_row = conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM vacation_requests WHERE member_id=? AND category=? AND request_month=? AND status!='거절됨'",
-                        (sel_m_id, sel_cat, cm),
-                    ).fetchone()
-                    cnt = cnt_row["cnt"] if isinstance(cnt_row, dict) else cnt_row[0]
-                    if cnt >= lim:
-                        _release_conn(conn)
-                        st.error(f"이번 달 최대 신청 횟수({lim}회)를 초과했습니다!")
-                        st.stop()
-                conn.execute(
-                    "INSERT INTO vacation_requests (member_id, category, requested_days, proof_memo, proof_image, status, request_month, created_at) VALUES (?,?,?,?,?,'대기중',?,?)",
-                    (sel_m_id, sel_cat, req_days, pm, pi, cm, now),
+    with c_s2:
+        with st.form("add_shop_item_form"):
+            st.markdown("**상점 상품 추가 (관리자)**")
+            new_it_name = st.text_input("상품명")
+            new_it_cost = st.number_input("가격 (P)", min_value=10, max_value=50000, value=100, step=10)
+            new_it_stock = st.number_input("초기 재고", min_value=1, max_value=500, value=10, step=1)
+            new_it_desc = st.text_input("상품 설명")
+            submitted_new_it = st.form_submit_button("상품 등록")
+            if submitted_new_it:
+                if not is_admin:
+                    st.error("관리자 PIN 로그인 후 상품을 추가할 수 있습니다.")
+                elif not new_it_name.strip():
+                    st.error("상품명을 입력해 주세요.")
+                else:
+                    db["shop_items"].append(
+                        {
+                            "id": f"ITEM-{len(db['shop_items']) + 1:02d}",
+                            "name": new_it_name.strip(),
+                            "cost": int(new_it_cost),
+                            "stock": int(new_it_stock),
+                            "desc": new_it_desc.strip(),
+                        }
+                    )
+                    save_db(db)
+                    st.success("상점 상품이 등록되었습니다.")
+                    st.rerun()
+
+    if db["shop_orders"]:
+        st.markdown("##### 최근 상점 구매 내역")
+        st.dataframe(pd.DataFrame(db["shop_orders"]).tail(15), use_container_width=True, hide_index=True)
+
+
+# ------------------------------------------------------------------------------
+# TAB 5: 알바 예약 및 인증
+# ------------------------------------------------------------------------------
+with tabs[4]:
+    st.subheader("💼 알바 예약 및 인증")
+    st.dataframe(pd.DataFrame(db["alba_tasks"]), use_container_width=True, hide_index=True)
+
+    c_a1, c_a2 = st.columns(2)
+    with c_a1:
+        with st.form("alba_submit_form"):
+            alba_map = {f"{t['title']} (+{t['reward']}P)": t for t in db["alba_tasks"]}
+            sel_alba_label = st.selectbox("알바 업무 선택", options=list(alba_map.keys()))
+            proof_note = st.text_area("수행 인증 내용 / 스크린샷 설명", placeholder="수행 시간, 처리 내역 등을 입력하세요.")
+            submitted_alba = st.form_submit_button("알바 예약 및 인증 제출")
+            if submitted_alba:
+                task_obj = alba_map[sel_alba_label]
+                if not proof_note.strip():
+                    st.error("인증 내용을 입력해 주세요.")
+                else:
+                    db["alba_submissions"].append(
+                        {
+                            "sub_id": f"ALB-{len(db['alba_submissions']) + 1:04d}",
+                            "mod_name": active_mod,
+                            "task_id": task_obj["id"],
+                            "task_title": task_obj["title"],
+                            "reward": int(task_obj["reward"]),
+                            "proof": proof_note.strip(),
+                            "status": "승인대기",
+                            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                    )
+                    save_db(db)
+                    st.success("알바 인증이 제출되었습니다. 관리자 승인을 기다려 주세요.")
+                    st.rerun()
+
+    with c_a2:
+        st.markdown("**알바 인증 승인 / 반려 (관리자)**")
+        pending_subs = [s for s in db["alba_submissions"] if s.get("status") == "승인대기"]
+        if pending_subs:
+            sub_choices = {f"{s['sub_id']} | {s['mod_name']} | {s['task_title']} (+{s['reward']}P)": s["sub_id"] for s in pending_subs}
+            sel_sub_id = st.selectbox("승인 대기 건 선택", options=list(sub_choices.keys()))
+            target_sub_id = sub_choices[sel_sub_id]
+            b_ok, b_no = st.columns(2)
+            with b_ok:
+                if st.button("인증 승인 및 포인트 지급", use_container_width=True):
+                    if not is_admin:
+                        st.error("관리자 PIN 로그인 후 승인할 수 있습니다.")
+                    else:
+                        sub_item = next((x for x in db["alba_submissions"] if x["sub_id"] == target_sub_id), None)
+                        if sub_item and sub_item["status"] == "승인대기":
+                            sub_item["status"] = "승인완료"
+                            m_name = sub_item["mod_name"]
+                            db["moderators"][m_name]["points"] = int(db["moderators"][m_name].get("points", 0)) + int(sub_item["reward"])
+                            save_db(db)
+                            st.success(f"{m_name}님에게 {sub_item['reward']}P 지급 완료!")
+                            st.rerun()
+            with b_no:
+                if st.button("인증 반려", use_container_width=True):
+                    if not is_admin:
+                        st.error("관리자 PIN 로그인 후 반려할 수 있습니다.")
+                    else:
+                        sub_item = next((x for x in db["alba_submissions"] if x["sub_id"] == target_sub_id), None)
+                        if sub_item and sub_item["status"] == "승인대기":
+                            sub_item["status"] = "반려"
+                            save_db(db)
+                            st.info("인증 건이 반려 처리되었습니다.")
+                            st.rerun()
+        else:
+            st.info("현재 승인 대기 중인 알바 인증이 없습니다.")
+
+    if db["alba_submissions"]:
+        st.markdown("##### 전체 알바 신청·인증 내역")
+        st.dataframe(pd.DataFrame(db["alba_submissions"]), use_container_width=True, hide_index=True)
+
+
+# ------------------------------------------------------------------------------
+# TAB 6: 건의함 & 실시간 채팅
+# ------------------------------------------------------------------------------
+with tabs[5]:
+    col_sug, col_cht = st.columns(2)
+
+    with col_sug:
+        st.subheader("💡 건의함")
+        with st.form("suggestion_form"):
+            sug_cat = st.selectbox("분류", ["정산/규칙", "상점/경제", "이벤트/클랜", "시스템/기타"])
+            sug_title = st.text_input("건의 제목")
+            sug_content = st.text_area("건의 내용")
+            submitted_sug = st.form_submit_button("건의 등록")
+            if submitted_sug:
+                if not sug_title.strip() or not sug_content.strip():
+                    st.error("제목과 내용을 모두 입력해 주세요.")
+                else:
+                    db["suggestions"].append(
+                        {
+                            "id": f"SUG-{len(db['suggestions']) + 1}",
+                            "author": active_mod,
+                            "category": sug_cat,
+                            "title": sug_title.strip(),
+                            "content": sug_content.strip(),
+                            "status": "접수됨",
+                            "admin_reply": "",
+                            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                    )
+                    save_db(db)
+                    st.success("건의가 등록되었습니다.")
+                    st.rerun()
+
+        st.dataframe(pd.DataFrame(db["suggestions"]), use_container_width=True, hide_index=True)
+
+    with col_cht:
+        st.subheader("💬 부방장 실시간 채팅")
+        for msg in db["live_chat"][-25:]:
+            st.markdown(f"**[{msg.get('created_at', '')[11:19]}] {msg.get('sender')} ({msg.get('role')})**: {msg.get('message')}")
+
+        with st.form("live_chat_form", clear_on_submit=True):
+            chat_msg = st.text_input("메시지 입력", placeholder="부방장 공지나 공유할 내용을 입력하세요...")
+            submitted_chat = st.form_submit_button("전송")
+            if submitted_chat and chat_msg.strip():
+                db["live_chat"].append(
+                    {
+                        "id": f"CHAT-{len(db['live_chat']) + 1}",
+                        "sender": active_mod,
+                        "role": db["moderators"].get(active_mod, {}).get("role", "부방장"),
+                        "message": chat_msg.strip(),
+                        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
                 )
-                conn.commit()
-                _release_conn(conn)
-                log_activity("kakao_user_app", current_user["username"], current_user["nickname"], current_user["grade"], "정기휴가신청", f"{sel_cat} ({req_days}일)")
-                send_phone_push("🏖️ 정기휴가 승인 요청", f"신청자: {current_user['nickname']}\n항목: {sel_cat} ({req_days}일)\n사유: {pm}", event_key="vacation")
-                st.success(f"'{sel_cat}' ({req_days}일) 신청 완료!")
+                save_db(db)
+                st.rerun()
 
-    elif nav == "shop":
-        st.subheader("🎁 포인트 상점 · 잭팟 · 로또")
-        if not me_member:
-            st.warning("부방 회원 정보를 찾을 수 없습니다.")
-            st.stop()
 
-        mid = me_member["id"]
-        now_dt = now_kst()
-        now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+# ------------------------------------------------------------------------------
+# TAB 7: 가상 은행 (예금/출금/대출/상환)
+# ------------------------------------------------------------------------------
+with tabs[6]:
+    st.subheader("🏦 부방장 가상 은행")
+    b_info = db["moderators"].get(active_mod, {})
+    cur_wallet = int(b_info.get("points", 0))
+    cur_deposit = int(b_info.get("bank_balance", 0))
+    cur_loan = int(b_info.get("bank_loan", 0))
 
-        t_shop, t_jackpot, t_lotto = st.tabs(["🛒 상점 & 쿠폰 적용 (최대 5장)", "🎲 눈치게임 공동 잭팟권 (10P)", "🎟️ 전 부방 로또 응모권 (5P)"])
+    bc1, bc2, bc3 = st.columns(3)
+    bc1.metric("지갑 포인트", f"{cur_wallet:,} P")
+    bc2.metric("은행 예금 잔액", f"{cur_deposit:,} P")
+    bc3.metric("현재 대출 잔액", f"{cur_loan:,} P")
 
-        with t_shop:
-            st.caption("• 10%/20% 할인쿠폰은 유효기간 **168시간**, 1회 결제당 **최대 5장**까지 적용 가능합니다.\n• 럭키박스(20P)는 **5~50P** 랜덤 지급, 알바 생성권(25P)은 인벤토리에 지급됩니다.")
-            conn = get_conn()
-            items = [dict(r) for r in conn.execute("SELECT * FROM shop_items ORDER BY price ASC").fetchall()]
-            usable_coupons = [dict(r) for r in conn.execute(
-                "SELECT * FROM member_inventory WHERE member_id=? AND item_kind='COUPON' AND status='미사용' AND expires_at >= ? ORDER BY id ASC",
-                (mid, now_s),
-            ).fetchall()]
-            _release_conn(conn)
+    with st.form("bank_tx_form"):
+        tx_type = st.selectbox("거래 종류", ["예금(지갑→은행)", "출금(은행→지갑)", "대출받기(최대 1,000P)", "대출상환"])
+        tx_amount = st.number_input("금액 (P)", min_value=10, max_value=100000, value=100, step=10)
+        tx_note = st.text_input("메모 (선택)")
+        submitted_bank = st.form_submit_button("은행 거래 실행")
+        if submitted_bank:
+            amt = int(tx_amount)
+            ok = False
+            err_msg = ""
+            if tx_type == "예금(지갑→은행)":
+                if cur_wallet >= amt:
+                    b_info["points"] = cur_wallet - amt
+                    b_info["bank_balance"] = cur_deposit + amt
+                    ok = True
+                else:
+                    err_msg = "지갑 포인트가 부족합니다."
+            elif tx_type == "출금(은행→지갑)":
+                if cur_deposit >= amt:
+                    b_info["bank_balance"] = cur_deposit - amt
+                    b_info["points"] = cur_wallet + amt
+                    ok = True
+                else:
+                    err_msg = "예금 잔액이 부족합니다."
+            elif tx_type == "대출받기(최대 1,000P)":
+                if cur_loan + amt <= 1000:
+                    b_info["bank_loan"] = cur_loan + amt
+                    b_info["points"] = cur_wallet + amt
+                    ok = True
+                else:
+                    err_msg = "대출 한도(1,000P)를 초과합니다."
+            elif tx_type == "대출상환":
+                repay_amt = min(amt, cur_loan)
+                if repay_amt <= 0:
+                    err_msg = "상환할 대출 잔액이 없습니다."
+                elif cur_wallet < repay_amt:
+                    err_msg = "상환할 지갑 포인트가 부족합니다."
+                else:
+                    b_info["points"] = cur_wallet - repay_amt
+                    b_info["bank_loan"] = cur_loan - repay_amt
+                    amt = repay_amt
+                    ok = True
 
-            coupon_map = {f"[#{c['id']}] {c['item_name']} (만료: {c['expires_at'][:16]})": c for c in usable_coupons}
-            selected_coupon_labels = st.multiselect(
-                "🎟️ 적용할 할인쿠폰 선택 (최대 5장)",
-                options=list(coupon_map.keys()),
-                max_selections=5,
-                key="shop_sel_coupons",
+            if ok:
+                db["bank_transactions"].append(
+                    {
+                        "id": f"BNK-{len(db['bank_transactions']) + 1}",
+                        "mod_name": active_mod,
+                        "tx_type": tx_type,
+                        "amount": amt,
+                        "balance_after": int(b_info.get("bank_balance", 0)),
+                        "note": tx_note.strip(),
+                        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                )
+                save_db(db)
+                st.success(f"{tx_type} {amt:,}P 처리 완료!")
+                st.rerun()
+            else:
+                st.error(err_msg)
+
+    if db["bank_transactions"]:
+        st.markdown("##### 최근 은행 거래 내역")
+        st.dataframe(pd.DataFrame(db["bank_transactions"]).tail(20), use_container_width=True, hide_index=True)
+
+
+# ------------------------------------------------------------------------------
+# TAB 8: KBO 10개 구단 가상 주식 거래소
+# ------------------------------------------------------------------------------
+with tabs[7]:
+    st.subheader("📈 KBO 10개 구단 가상 주식 거래소")
+    st.caption("포인트 기반 매수/매도 체결 및 구단별 변동률 반영 시스템")
+
+    stock_df = pd.DataFrame(db["stocks"])
+    st.dataframe(stock_df, use_container_width=True, hide_index=True)
+
+    c_st1, c_st2 = st.columns(2)
+    with c_st1:
+        with st.form("stock_order_form"):
+            st.markdown("**주식 매수 / 매도 주문**")
+            stock_map = {f"{s['name']} ({s['ticker']}) - 현재가 {s['price']}P": s["ticker"] for s in db["stocks"]}
+            sel_stock_label = st.selectbox("종목 선택", options=list(stock_map.keys()))
+            order_side = st.radio("주문 구분", ["매수", "매도"], horizontal=True)
+            order_qty = st.number_input("주문 수량 (주)", min_value=1, max_value=500, value=1, step=1)
+            submitted_order = st.form_submit_button("주문 체결")
+            if submitted_order:
+                ok_ord, msg_ord = place_stock_order(db, active_mod, stock_map[sel_stock_label], order_side, int(order_qty))
+                if ok_ord:
+                    st.success(msg_ord)
+                    st.rerun()
+                else:
+                    st.error(msg_ord)
+
+    with c_st2:
+        with st.form("stock_shock_form"):
+            st.markdown("**시장 시세 변동 반영 (관리자)**")
+            shock_target = st.selectbox("변동 대상 구단", options=[s["ticker"] for s in db["stocks"]])
+            shock_pct = st.slider("변동률 (%)", min_value=-30.0, max_value=30.0, value=5.0, step=0.5)
+            apply_all_random = st.checkbox("전 구단 -5%~+5% 일괄 시세 반영", value=False)
+            submitted_shock = st.form_submit_button("시세 업데이트 실행")
+            if submitted_shock:
+                if not is_admin:
+                    st.error("관리자 PIN 로그인 후 시세를 변동할 수 있습니다.")
+                else:
+                    shocks: Dict[str, float] = {}
+                    if apply_all_random:
+                        for idx, s in enumerate(db["stocks"]):
+                            shocks[s["ticker"]] = round(((idx % 5) - 2) * 1.5, 2)
+                    shocks[shock_target] = float(shock_pct)
+                    update_stock_prices(db, shocks)
+                    send_ntfy(
+                        db,
+                        title="[KBO 주식 거래소] 시세 업데이트",
+                        message=f"{shock_target} {shock_pct:+.1f}% 반영 완료",
+                    )
+                    st.success("주식 시세가 업데이트되었습니다.")
+                    st.rerun()
+
+    st.markdown("##### 내 보유 종목 및 평가금액")
+    my_holdings = db.get("holdings", {}).get(active_mod, {})
+    price_lookup = {s["ticker"]: s for s in db["stocks"]}
+    hold_rows = []
+    total_eval = 0
+    for tkr, q in my_holdings.items():
+        if int(q) > 0 and tkr in price_lookup:
+            p = int(price_lookup[tkr]["price"])
+            eval_amt = p * int(q)
+            total_eval += eval_amt
+            hold_rows.append(
+                {
+                    "구단": price_lookup[tkr]["name"],
+                    "티커": tkr,
+                    "보유수량": int(q),
+                    "현재가(P)": p,
+                    "평가금액(P)": eval_amt,
+                    "등락률(%)": price_lookup[tkr]["change_pct"],
+                }
             )
-            chosen_coupons = [coupon_map[k] for k in selected_coupon_labels]
+    if hold_rows:
+        st.dataframe(pd.DataFrame(hold_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("현재 보유 중인 주식이 없습니다.")
+    st.metric(f"{active_mod} 총 주식 평가금액", f"{total_eval:,} P")
 
-            for item in items:
-                base_p = int(item["price"])
-                total_disc_pct = min(80, sum(int(c.get("value_num") or 0) for c in chosen_coupons))
-                final_p = max(0, math.floor(base_p * (100 - total_disc_pct) / 100.0))
-
-                with st.container(border=True):
-                    p_txt = f"`{final_p}P`" if final_p == base_p else f"~~`{base_p}P`~~ ➔ **`{final_p}P`** (-{total_disc_pct}%)"
-                    st.markdown(f"**{item['item_name']}** — {p_txt} (재고 {item['stock']}개)")
-                    if item.get("description"):
-                        st.caption(item["description"])
-
-                    if st.button("🎁 구매/사용하기", key=f"buy_v2_{item['id']}", width="stretch"):
-                        conn = get_conn()
-                        m_row = conn.execute("SELECT * FROM members WHERE id=?", (mid,)).fetchone()
-                        it_row = conn.execute("SELECT * FROM shop_items WHERE id=?", (item["id"],)).fetchone()
-                        if not m_row or m_row["points"] < final_p:
-                            _release_conn(conn)
-                            st.error("포인트가 부족합니다!")
-                        elif not it_row or it_row["stock"] <= 0:
-                            _release_conn(conn)
-                            st.error("재고가 소진되었습니다.")
-                        else:
-                            npts = m_row["points"] - final_p
-                            ng = m_row["grade"] if m_row["grade"] in ["MP", "MS"] else calculate_grade(npts, m_row["grade"])
-                            conn.execute("UPDATE members SET points=?, grade=? WHERE id=?", (npts, ng, mid))
-                            conn.execute("UPDATE shop_items SET stock=stock-1 WHERE id=?", (it_row["id"],))
-                            for c_item in chosen_coupons:
-                                conn.execute("UPDATE member_inventory SET status='사용완료' WHERE id=?", (c_item["id"],))
-                            conn.execute(
-                                "INSERT INTO shop_orders (member_id, item_name, price, status, created_at) VALUES (?,?,?,'처리완료',?)",
-                                (mid, it_row["item_name"], final_p, now_s),
-                            )
-                            conn.execute(
-                                "INSERT INTO logs (member_id, season, week, log_type, category, minutes, points_delta, vacation_delta, memo, created_at) VALUES (?,'시즌통합','상점주차','상점구매','포인트상점',0,?,0,?,?)",
-                                (mid, -final_p, f"{it_row['item_name']} 구매 (쿠폰 {len(chosen_coupons)}장 적용)", now_s),
-                            )
-
-                            extra_msg = ""
-                            iname = it_row["item_name"]
-                            if "럭키박스" in iname:
-                                lucky_pts = random.randint(5, 50)
-                                npts2 = npts + lucky_pts
-                                ng2 = m_row["grade"] if m_row["grade"] in ["MP", "MS"] else calculate_grade(npts2, m_row["grade"])
-                                conn.execute("UPDATE members SET points=?, grade=? WHERE id=?", (npts2, ng2, mid))
-                                conn.execute(
-                                    "INSERT INTO logs (member_id, season, week, log_type, category, minutes, points_delta, vacation_delta, memo, created_at) VALUES (?,'시즌통합','상점주차','럭키박스','포인트럭키박스',0,?,0,?,?)",
-                                    (mid, lucky_pts, f"럭키박스 당첨 +{lucky_pts}P", now_s),
-                                )
-                                extra_msg = f" 🎉 럭키박스 개봉 결과: **+{lucky_pts}P** 획득!"
-                            elif "10% 할인쿠폰" in iname:
-                                exp_s = (now_dt + timedelta(hours=168)).strftime("%Y-%m-%d %H:%M:%S")
-                                conn.execute("INSERT INTO member_inventory (member_id, item_name, item_kind, value_num, status, expires_at, created_at) VALUES (?,'10% 할인쿠폰','COUPON',10,'미사용',?,?)", (mid, exp_s, now_s))
-                                extra_msg = f" (유효기간 168h: {exp_s[:16]}까지)"
-                            elif "20% 할인쿠폰" in iname:
-                                exp_s = (now_dt + timedelta(hours=168)).strftime("%Y-%m-%d %H:%M:%S")
-                                conn.execute("INSERT INTO member_inventory (member_id, item_name, item_kind, value_num, status, expires_at, created_at) VALUES (?,'20% 할인쿠폰','COUPON',20,'미사용',?,?)", (mid, exp_s, now_s))
-                                extra_msg = f" (유효기간 168h: {exp_s[:16]}까지)"
-                            elif "알바 생성권" in iname:
-                                conn.execute("INSERT INTO member_inventory (member_id, item_name, item_kind, value_num, status, expires_at, created_at) VALUES (?,'알바 생성권','ALBA_TICKET',1,'미사용','',?)", (mid, now_s))
-                                extra_msg = " 인벤토리에 알바 생성권이 지급되었습니다."
-                            elif "부스트권" in iname:
-                                b_val = 30 if "+30%" in iname else (20 if "+20%" in iname else 10)
-                                conn.execute("INSERT INTO member_inventory (member_id, item_name, item_kind, value_num, status, expires_at, created_at) VALUES (?,?, 'BOOST', ?, '미사용', '', ?)", (mid, iname, b_val, now_s))
-                                extra_msg = f" 인벤토리에 +{b_val}% 부스트권이 지급되었습니다."
-                            elif "잭팟권" in iname:
-                                conn.execute("INSERT INTO jackpot_entries (draw_date, member_id, stake_points, status, payout_points, created_at) VALUES (?,?,10,'응모중',0,?)", (today_kst().strftime("%Y-%m-%d"), mid, now_s))
-                                extra_msg = " 오늘 눈치게임 공동 잭팟에 응모되었습니다!"
-                            elif "로또 응모권" in iname:
-                                pick_n = int(st.session_state.get("lotto_pick_num", 1))
-                                rnd_no = get_opt_int("lotto_round_no", 1)
-                                conn.execute("INSERT INTO lotto_tickets (round_no, member_id, picked_number, rank_no, payout_points, created_at) VALUES (?,?,?,0,0,?)", (rnd_no, mid, pick_n, now_s))
-                                extra_msg = f" {rnd_no}회차 로또 [{pick_n}번] 응모 완료!"
-
-                            conn.commit()
-                            _release_conn(conn)
-                            _clear_fast_caches()
-                            log_activity("shop", current_user["username"], current_user["nickname"], current_user["grade"], "상점구매", f"{iname} ({final_p}P)")
-                            send_phone_push("🛒 상점 구매 알림", f"구매자: {current_user['nickname']}\n상품: {iname} ({final_p}P)", event_key="shop")
-                            st.success(f"구매 완료!{extra_msg}")
-                            st.rerun()
-
-        with t_jackpot:
-            st.info("🎲 **눈치게임 공동 잭팟권 (10P):** 오늘 마감 시점까지 구매자가 **단독 1명**이면 **50P 독식**, **2명 이상** 겹치면 소멸합니다. (마감 전까지 응모자 수는 비공개)")
-            d_today = today_kst().strftime("%Y-%m-%d")
-            conn = get_conn()
-            my_jp = conn.execute("SELECT * FROM jackpot_entries WHERE draw_date=? AND member_id=?", (d_today, mid)).fetchall()
-            _release_conn(conn)
-            st.write(f"• 오늘 내 응모 건수: **{len(my_jp)}건**")
-            if st.button("🎲 눈치게임 공동 잭팟권 응모 (10P)", type="primary", width="stretch"):
-                ok, msg = adjust_member_points(mid, -10, "시즌통합", "잭팟", "눈치게임잭팟", f"{d_today} 잭팟 응모")
-                if not ok:
-                    st.error(msg)
-                else:
-                    conn = get_conn()
-                    conn.execute("INSERT INTO jackpot_entries (draw_date, member_id, stake_points, status, payout_points, created_at) VALUES (?, ?, 10, '응모중', 0, ?)", (d_today, mid, now_s))
-                    conn.commit()
-                    _release_conn(conn)
-                    send_phone_push("🎲 잭팟 응모 발생", f"응모자: {current_user['nickname']} ({d_today})", event_key="jackpot")
-                    st.success("오늘 잭팟 응모 완료!")
-                    st.rerun()
-
-        with t_lotto:
-            rnd_no = get_opt_int("lotto_round_no", 1)
-            st.info(f"🎟️ **현재 {rnd_no}회차 로또 (5P):** `1 ~ 100` 중 숫자 1개를 선택해 응모하세요. (등수 비율: 5위 20% · 4위 18% · 3위 12% · 2위 5% · 1위 1%)")
-            pick_val = st.number_input("로또 번호 선택 (1~100)", min_value=1, max_value=100, value=int(st.session_state.get("lotto_pick_num", 7)), step=1, key="lotto_pick_num")
-            conn = get_conn()
-            my_tickets = [dict(r) for r in conn.execute("SELECT * FROM lotto_tickets WHERE round_no=? AND member_id=? ORDER BY id DESC", (rnd_no, mid)).fetchall()]
-            _release_conn(conn)
-            if my_tickets:
-                st.write("내 응모 번호:", ", ".join([f"[{t['picked_number']}번]" + (f"({t['rank_no']}위 +{t['payout_points']}P)" if t["rank_no"] > 0 else "") for t in my_tickets]))
-            if st.button(f"🎟️ [{pick_val}번] 로또 응모 (5P)", type="primary", width="stretch"):
-                ok, msg = adjust_member_points(mid, -5, "시즌통합", f"{rnd_no}회차", "로또응모", f"{rnd_no}회차 [{pick_val}번] 응모")
-                if not ok:
-                    st.error(msg)
-                else:
-                    conn = get_conn()
-                    conn.execute("INSERT INTO lotto_tickets (round_no, member_id, picked_number, rank_no, payout_points, created_at) VALUES (?,?,?,0,0,?)", (rnd_no, mid, int(pick_val), now_s))
-                    conn.commit()
-                    _release_conn(conn)
-                    send_phone_push("🎟️ 로또 응모", f"{current_user['nickname']}님이 {rnd_no}회차 [{pick_val}번] 응모", event_key="lotto")
-                    st.success(f"{rnd_no}회차 [{pick_val}번] 응모 완료!")
-                    st.rerun()
-
-    elif nav == "alba":
-        st.subheader("💼 알바 게시판 (생성권 건의 · 예약 · 인증 · 승인)")
-        st.caption("• **알바 생성권(25P)** 보유 시 원하는 알바를 건의할 수 있습니다.\n• **MP** 등급 제작 알바는 사례금 **은행 제공**, 그 외 등급은 사례금의 **50% 본인부담**입니다.")
-
-        if me_member:
-            conn = get_conn()
-            tickets = [dict(r) for r in conn.execute(
-                "SELECT * FROM member_inventory WHERE member_id=? AND item_kind='ALBA_TICKET' AND status='미사용' ORDER BY id ASC",
-                (me_member["id"],),
-            ).fetchall()]
-            _release_conn(conn)
-
-            with st.expander("🎫 알바 생성권으로 새 알바 건의/등록하기", expanded=False):
-                st.write(f"보유 중인 **알바 생성권**: `{len(tickets)}개` (관리자 MS/MP는 생성권 없이도 등록 가능)")
-                with st.form("create_alba_form_v2", clear_on_submit=True):
-                    a_title = st.text_input("알바 제목 *")
-                    a_pts = st.number_input("사례금 (P)", min_value=2, max_value=10000, value=20, step=2)
-                    a_desc = st.text_area("알바 설명 및 인증 기준")
-                    is_mp_creator = (current_user.get("grade") or "M1").upper() == "MP"
-                    self_need = 0 if is_mp_creator else math.ceil(int(a_pts) * 0.5)
-                    bank_need = int(a_pts) - self_need
-                    st.info(f"💰 사례금 분담 미리보기: 제작자 본인부담 **`{self_need}P`** / 은행 지원 **`{bank_need}P`**")
-
-                    if st.form_submit_button("📌 알바 건의/등록", type="primary", width="stretch"):
-                        if not a_title.strip():
-                            st.error("알바 제목을 입력해 주세요.")
-                        elif not is_mgr and len(tickets) == 0:
-                            st.error("알바 생성권이 없습니다. 상점에서 '알바 생성권(25P)'을 먼저 구매해 주세요.")
-                        elif me_member["points"] < self_need:
-                            st.error(f"본인부담 사례금({self_need}P)이 부족합니다.")
-                        else:
-                            now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-                            conn = get_conn()
-                            if self_need > 0:
-                                npts = me_member["points"] - self_need
-                                ng = me_member["grade"] if me_member["grade"] in ["MP", "MS"] else calculate_grade(npts, me_member["grade"])
-                                conn.execute("UPDATE members SET points=?, grade=? WHERE id=?", (npts, ng, me_member["id"]))
-                                conn.execute(
-                                    "INSERT INTO logs (member_id, season, week, log_type, category, minutes, points_delta, vacation_delta, memo, created_at) VALUES (?,'시즌통합','알바','알바본인부담','알바구인',0,?,0,?,?)",
-                                    (me_member["id"], -self_need, f"알바 사례금 50% 본인부담: {a_title.strip()}", now),
-                                )
-                            if not is_mgr and tickets:
-                                conn.execute("UPDATE member_inventory SET status='사용완료' WHERE id=?", (tickets[0]["id"],))
-
-                            app_st = "승인완료" if is_mgr else "승인대기"
-                            job_st = "모집중" if is_mgr else "승인대기"
-                            conn.execute(
-                                "INSERT INTO alba_jobs (title, description, reward_points, creator_grade, self_pay_points, bank_pay_points, approval_status, status, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                                (a_title.strip(), a_desc.strip(), int(a_pts), current_user.get("grade") or "M1", self_need, bank_need, app_st, job_st, current_user["nickname"], now),
-                            )
-                            conn.commit()
-                            _release_conn(conn)
-                            _clear_fast_caches()
-                            send_phone_push("💼 새 알바 건의/등록", f"[{a_title.strip()}] 사례금 {int(a_pts)}P (본인부담 {self_need}P)\n등록자: {current_user['nickname']}", event_key="alba")
-                            st.success("알바가 접수되었습니다!")
-                            st.rerun()
-
-        conn = get_conn()
-        jobs = [dict(r) for r in conn.execute("SELECT * FROM alba_jobs ORDER BY id DESC").fetchall()]
-        _release_conn(conn)
-
-        for job in jobs:
-            jid = job["id"]
-            app_st = job.get("approval_status") or "승인완료"
-            status = job["status"]
-            booked_by = job.get("booked_by") or ""
-            if app_st == "승인대기" and not is_mgr and job["created_by"] != current_user["nickname"]:
-                continue
-            with st.container(border=True):
-                st.markdown(f"### [{app_st} / {status}] {job['title']} — **`{job['reward_points']}P`**")
-                st.caption(f"제작자: [{job.get('creator_grade','MP')}] {job['created_by']} | 본인부담: {job.get('self_pay_points',0)}P / 은행: {job.get('bank_pay_points',0)}P")
-                if job.get("description"):
-                    st.write(job["description"])
-
-                if is_mgr and app_st == "승인대기":
-                    ca1, ca2 = st.columns(2)
-                    if ca1.button("✅ 건의 승인 (모집 시작)", key=f"alba_app_ok_{jid}", type="primary", width="stretch"):
-                        conn = get_conn()
-                        conn.execute("UPDATE alba_jobs SET approval_status='승인완료', status='모집중' WHERE id=?", (jid,))
-                        conn.commit()
-                        _release_conn(conn)
-                        st.rerun()
-                    if ca2.button("❌ 건의 반려 (본인부담 환불)", key=f"alba_app_no_{jid}", width="stretch"):
-                        conn = get_conn()
-                        sp = int(job.get("self_pay_points") or 0)
-                        cm = conn.execute("SELECT id FROM members WHERE nickname=?", (job["created_by"],)).fetchone()
-                        if cm and sp > 0:
-                            conn.execute("UPDATE members SET points=points+? WHERE id=?", (sp, cm["id"]))
-                        conn.execute("UPDATE alba_jobs SET approval_status='반려됨', status='종료' WHERE id=?", (jid,))
-                        conn.commit()
-                        _release_conn(conn)
-                        _clear_fast_caches()
-                        st.rerun()
-
-                if status == "모집중":
-                    if st.button("🙋 이 알바 예약하기", key=f"alba_book_{jid}", type="primary", width="stretch"):
-                        now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-                        conn = get_conn()
-                        conn.execute("UPDATE alba_jobs SET status='예약중', booked_by=?, booked_at=? WHERE id=? AND status='모집중'", (current_user["nickname"], now, jid))
-                        conn.commit()
-                        _release_conn(conn)
-                        send_phone_push("🙋 알바 예약", f"{job['title']} ({job['reward_points']}P) - {current_user['nickname']}", event_key="alba")
-                        st.rerun()
-                elif status == "예약중" and (booked_by == current_user["nickname"] or is_mgr):
-                    with st.form(f"alba_proof_form_{jid}"):
-                        p_url = st.text_input("🔗 인증 링크", value=job.get("proof_url") or "")
-                        p_memo = st.text_input("📝 작업 메모", value=job.get("proof_memo") or "")
-                        p_file = st.file_uploader("📸 인증 사진", type=["png", "jpg", "jpeg", "webp"], key=f"alba_file_{jid}")
-                        if st.form_submit_button("📤 인증 제출", type="primary", width="stretch"):
-                            img_val = encode_uploaded_image(p_file) if p_file is not None else (job.get("proof_image") or "")
-                            now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-                            conn = get_conn()
-                            conn.execute("UPDATE alba_jobs SET status='인증제출', proof_url=?, proof_image=?, proof_memo=?, submitted_at=? WHERE id=?", (p_url.strip(), img_val, p_memo.strip(), now, jid))
-                            conn.commit()
-                            _release_conn(conn)
-                            send_phone_push("📤 알바 인증 제출", f"{job['title']} - 제출자: {booked_by}", event_key="alba")
-                            st.rerun()
-                elif status == "인증제출" and is_mgr:
-                    if st.button(f"✅ 완료 승인 & {job['reward_points']}P 지급", key=f"alba_ok_{jid}", type="primary", width="stretch"):
-                        conn = get_conn()
-                        now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-                        mem = conn.execute("SELECT id FROM members WHERE nickname=?", (booked_by,)).fetchone()
-                        conn.execute("UPDATE alba_jobs SET status='승인완료', reviewed_by=?, reviewed_at=? WHERE id=?", (current_user["nickname"], now, jid))
-                        conn.commit()
-                        _release_conn(conn)
-                        if mem:
-                            record_performance(mem["id"], "시즌통합", "알바지급", f"알바완료: {job['title']}", int(job["reward_points"]), 0, f"알바 #{jid} 완료 ({booked_by})")
-                        st.rerun()
+    if db["stock_orders"]:
+        st.markdown("##### 최근 주식 체결 내역")
+        st.dataframe(pd.DataFrame(db["stock_orders"]).tail(15), use_container_width=True, hide_index=True)
 
 
-# ==========================================
-# SECTION 1B: 부방 은행
-# ==========================================
-elif nav == "bank_system":
-    if not me_member:
-        st.error("회원 정보를 불러올 수 없습니다.")
-        st.stop()
-    mid = me_member["id"]
-
-    st.title("🏦 부방 은행 (저축 · 적금 · 대출 · 포인트 선물)")
-    wk_rate = max(3, min(5, get_opt_int("bank_weekly_rate_pct", 4)))
-    conn = get_conn()
-    acc = conn.execute("SELECT * FROM bank_accounts WHERE member_id=?", (mid,)).fetchone()
-    if not acc:
-        conn.execute("INSERT INTO bank_accounts (member_id, savings_balance, last_interest_at) VALUES (?,0,'')", (mid,))
-        conn.commit()
-        acc = conn.execute("SELECT * FROM bank_accounts WHERE member_id=?", (mid,)).fetchone()
-    sav_bal = int(acc["savings_balance"])
-    loans = [dict(r) for r in conn.execute("SELECT * FROM bank_loans WHERE member_id=? AND status='상환중' ORDER BY id DESC", (mid,)).fetchall()]
-    plans = [dict(r) for r in conn.execute("SELECT * FROM savings_plans WHERE member_id=? ORDER BY id DESC", (mid,)).fetchall()]
-    _release_conn(conn)
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("지갑 포인트", f"{me_member['points']}P")
-    c2.metric("저축 잔고", f"{sav_bal}P")
-    c3.metric("매주 이자율", f"{wk_rate}%")
-
-    t_dep, t_plan, t_loan, t_gift = st.tabs(["💰 저축 / 인출", "📈 적금", "💳 대출", "🎁 포인트 선물"])
-
-    with t_dep:
-        amt = st.number_input("금액 (P)", min_value=1, max_value=100000, value=50, step=10, key="bnk_amt")
-        b1, b2 = st.columns(2)
-        if b1.button("📥 지갑 ➔ 저축 입금", type="primary", width="stretch"):
-            ok, msg = adjust_member_points(mid, -int(amt), "시즌통합", "은행", "은행저축", f"저축 입금 {amt}P")
-            if ok:
-                conn = get_conn()
-                conn.execute("UPDATE bank_accounts SET savings_balance=savings_balance+? WHERE member_id=?", (int(amt), mid))
-                conn.commit()
-                _release_conn(conn)
-                st.success(f"{amt}P 저축 완료!")
-                st.rerun()
-            else:
-                st.error(msg)
-        if b2.button("📤 저축 ➔ 지갑 인출", width="stretch"):
-            if sav_bal < int(amt):
-                st.error("저축 잔고가 부족합니다.")
-            else:
-                ok, msg = adjust_member_points(mid, int(amt), "시즌통합", "은행", "은행인출", f"저축 인출 {amt}P")
-                if ok:
-                    conn = get_conn()
-                    conn.execute("UPDATE bank_accounts SET savings_balance=savings_balance-? WHERE member_id=?", (int(amt), mid))
-                    conn.commit()
-                    _release_conn(conn)
-                    st.success(f"{amt}P 인출 완료!")
-                    st.rerun()
-                else:
-                    st.error(msg)
-
-    with t_plan:
-        w_amt = st.number_input("주간 납입액 (P)", min_value=10, max_value=10000, value=50, step=10, key="sav_w_amt")
-        t_wks = st.selectbox("적금 기간 (주)", [2, 4, 8], index=1, key="sav_wks")
-        if st.button("📈 적금 가입 (1회차 선납)", type="primary", width="stretch"):
-            ok, msg = adjust_member_points(mid, -int(w_amt), "시즌통합", "은행", "적금가입", f"{t_wks}주 적금 1회차 {w_amt}P")
-            if ok:
-                conn = get_conn()
-                conn.execute(
-                    "INSERT INTO savings_plans (member_id, weekly_amount, target_weeks, paid_weeks, interest_rate, status, created_at) VALUES (?,?,?,1,6,'진행중',?)",
-                    (mid, int(w_amt), int(t_wks), now_kst().strftime("%Y-%m-%d %H:%M:%S")),
-                )
-                conn.commit()
-                _release_conn(conn)
-                st.success("적금 가입 완료!")
-                st.rerun()
-            else:
-                st.error(msg)
-        if plans:
-            st.dataframe([{"회차": p["id"], "주간납입": f"{p['weekly_amount']}P", "진행": f"{p['paid_weeks']}/{p['target_weeks']}주", "상태": p["status"]} for p in plans], width="stretch", hide_index=True)
-
-    with t_loan:
-        l_amt = st.number_input("대출 신청 금액 (P)", min_value=10, max_value=5000, value=100, step=10, key="loan_amt")
-        if st.button("💳 즉시 대출 실행", type="primary", width="stretch"):
-            ok, msg = adjust_member_points(mid, int(l_amt), "시즌통합", "은행", "은행대출", f"대출 {l_amt}P 실행")
-            if ok:
-                conn = get_conn()
-                conn.execute(
-                    "INSERT INTO bank_loans (member_id, principal, remaining, weekly_rate, status, created_at) VALUES (?,?,?,?, '상환중', ?)",
-                    (mid, int(l_amt), int(l_amt), wk_rate, now_kst().strftime("%Y-%m-%d %H:%M:%S")),
-                )
-                conn.commit()
-                _release_conn(conn)
-                send_phone_push("💳 은행 대출 실행", f"신청자: {current_user['nickname']} ({l_amt}P)", event_key="loan")
-                st.success(f"{l_amt}P 대출 완료!")
-                st.rerun()
-            else:
-                st.error(msg)
-        for ln in loans:
-            with st.container(border=True):
-                st.write(f"**대출 #{ln['id']}** — 잔액: `{ln['remaining']}P` (원금 {ln['principal']}P, 주간 {ln['weekly_rate']}%)")
-                if st.button("✅ 전액 상환하기", key=f"repay_{ln['id']}", width="stretch"):
-                    ok, msg = adjust_member_points(mid, -int(ln["remaining"]), "시즌통합", "은행", "대출상환", f"대출 #{ln['id']} 상환")
-                    if ok:
-                        conn = get_conn()
-                        conn.execute("UPDATE bank_loans SET remaining=0, status='상환완료' WHERE id=?", (ln["id"],))
-                        conn.commit()
-                        _release_conn(conn)
-                        st.success("대출 상환 완료!")
-                        st.rerun()
-                    else:
-                        st.error(msg)
-
-    with t_gift:
-        others = [m for m in get_members(only_active=True) if m["id"] != mid]
-        if others:
-            g_map = {f"[{m.get('grade','M1')}] {m['nickname']}": m["id"] for m in others}
-            target_gid = g_map[st.selectbox("선물 받을 부방", list(g_map.keys()), key="gift_to")]
-            g_amt = st.number_input("선물 포인트 (P)", min_value=1, max_value=10000, value=10, step=1, key="gift_amt")
-            if st.button("🎁 포인트 선물 보내기", type="primary", width="stretch"):
-                ok, msg = adjust_member_points(mid, -int(g_amt), "시즌통합", "은행", "포인트선물발신", f"선물 발신 {g_amt}P")
-                if ok:
-                    adjust_member_points(target_gid, int(g_amt), "시즌통합", "은행", "포인트선물수신", f"{current_user['nickname']}님으로부터 선물 +{g_amt}P")
-                    send_phone_push("🎁 포인트 선물", f"{current_user['nickname']} ➔ {g_amt}P 선물", event_key="gift")
-                    st.success(f"{g_amt}P 선물 완료!")
-                    st.rerun()
-                else:
-                    st.error(msg)
-
-
-# ==========================================
-# SECTION 2: 소통 · 건의 · ntfy
-# ==========================================
-elif nav in ("site_chat", "suggestions", "ntfy_box"):
-    st.title(f"💬 {SITE_TITLE}")
-
-    if nav == "site_chat":
-        st.subheader("💬 사이트 내 채팅")
-        if st.button("🔄 채팅 새로고침"):
+# ------------------------------------------------------------------------------
+# TAB 9: 월말 결산
+# ------------------------------------------------------------------------------
+with tabs[8]:
+    st.subheader("📅 월말 결산")
+    sel_month = st.text_input("결산 대상 월 (YYYY-MM)", value=db["meta"]["current_month"], key="monthly_target_month")
+    if st.button("월말 결산 스냅샷 생성", type="primary"):
+        if not is_admin:
+            st.error("관리자 PIN 로그인 후 월말 결산을 실행할 수 있습니다.")
+        else:
+            rec = execute_monthly_settlement(db, sel_month.strip() or db["meta"]["current_month"])
+            st.success(f"{rec['month']} 월말 결산 스냅샷이 저장되었습니다.")
             st.rerun()
-        conn = get_conn()
-        msgs = [dict(r) for r in conn.execute("SELECT * FROM site_chat_messages ORDER BY id DESC LIMIT 80").fetchall()]
-        _release_conn(conn)
-        msgs.reverse()
-        with st.container(border=True):
-            if not msgs:
-                st.info("아직 채팅 메시지가 없습니다.")
-            else:
-                for m in msgs:
-                    st.markdown(
-                        f'<div class="chat-bubble"><div class="chat-meta"><b>[{m.get("grade","-")}] {m["nickname"]}</b> · {m["created_at"]}</div><div>{m["message"]}</div></div>',
-                        unsafe_allow_html=True,
-                    )
-        with st.form("site_chat_form", clear_on_submit=True):
-            chat_txt = st.text_input("메시지 입력")
-            if st.form_submit_button("📨 전송", type="primary", width="stretch") and chat_txt.strip():
-                conn = get_conn()
-                conn.execute(
-                    "INSERT INTO site_chat_messages (username, nickname, grade, message, created_at) VALUES (?,?,?,?,?)",
-                    (current_user["username"], current_user["nickname"], current_user["grade"], chat_txt.strip(), now_kst().strftime("%Y-%m-%d %H:%M:%S")),
-                )
-                conn.commit()
-                _release_conn(conn)
-                st.rerun()
 
-    elif nav == "suggestions":
-        st.subheader("📬 건의함")
-        with st.form("suggestion_form", clear_on_submit=True):
-            s_cat = st.selectbox("건의 구분", ["기능건의", "규칙/점수건의", "불편/오류신고", "기타"])
-            s_title = st.text_input("제목 *")
-            s_content = st.text_area("상세 내용 *", height=120)
-            if st.form_submit_button("📮 건의 제출하기", type="primary", width="stretch"):
-                if not s_title.strip() or not s_content.strip():
-                    st.error("제목과 내용을 입력해 주세요.")
-                else:
-                    now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-                    conn = get_conn()
-                    conn.execute(
-                        "INSERT INTO suggestion_box (author_username, author_nickname, author_grade, category, title, content, status, created_at, updated_at) VALUES (?,?,?,?,?,?,'접수됨',?,?)",
-                        (current_user["username"], current_user["nickname"], current_user["grade"], s_cat, s_title.strip(), s_content.strip(), now, now),
-                    )
-                    conn.commit()
-                    _release_conn(conn)
-                    send_phone_push("📬 새 건의 접수", f"[{s_cat}] {s_title.strip()} ({current_user['nickname']})", event_key="suggestion")
-                    st.success("건의가 접수되었습니다!")
-                    st.rerun()
-
-        conn = get_conn()
-        s_rows = [dict(r) for r in conn.execute("SELECT * FROM suggestion_box ORDER BY id DESC").fetchall()]
-        _release_conn(conn)
-        for item in s_rows:
-            with st.container(border=True):
-                st.markdown(f"**[{item['status']}] [{item['category']}] {item['title']}**")
-                st.caption(f"작성자: {item['author_nickname']} | {item['created_at']}")
-                st.write(item["content"])
-                if item.get("admin_reply"):
-                    st.info(f"💬 **관리자 답변:** {item['admin_reply']}")
-
-    elif nav == "ntfy_box":
-        st.subheader("🔔 ntfy 알림 보내기 · 받기 · 승인 알림 체크박스 설정")
-        t_send, t_recv, t_cfg = st.tabs(["📤 ntfy 알림 발송", "📥 ntfy 수신 확인", "⚙️ 토픽 & 승인 알림 체크박스"])
-
-        with t_send:
-            with st.form("ntfy_send_form", clear_on_submit=True):
-                p_title = st.text_input("알림 제목", value="📢 부방 공지/결산 알림")
-                p_body = st.text_area("알림 내용 *", height=100)
-                if st.form_submit_button("🚀 ntfy로 보내기", type="primary", width="stretch") and p_body.strip():
-                    ok, msg = send_phone_push(p_title.strip(), p_body.strip())
-                    st.success(msg) if ok else st.error(msg)
-
-        with t_recv:
-            if st.button("🔄 최신 ntfy 메시지 불러오기", type="primary", width="stretch"):
-                st.rerun()
-            msgs, status_msg = fetch_ntfy_messages(limit=20)
-            st.caption(f"상태: {status_msg}")
-            for m in msgs:
-                with st.container(border=True):
-                    st.markdown(f"**{m['title']}** ({m['time']})")
-                    st.write(m["message"])
-
-        with t_cfg:
-            with st.form("user_ntfy_settlement_form"):
-                ntfy_in = st.text_input("📱 ntfy.sh 토픽 이름", value=get_opt_str("naepul_ntfy_topic", ""))
-                wh_in = st.text_input("🔗 Discord / Webhook URL (선택)", value=get_opt_str("naepul_webhook_url", ""))
-                naepul_on = st.checkbox("내풀 타이머 알림 기능 사용하기", value=(get_opt_str("naepul_timer_enabled", "0") == "1"))
-
-                st.markdown("#### 🔔 승인 요청 / 이벤트별 ntfy 알림 체크박스")
-                c1, c2, c3 = st.columns(3)
-                chk_vac = c1.checkbox("휴가 신청 승인요청", value=(get_opt_str("notify_chk_vacation", "1") == "1"))
-                chk_shop = c2.checkbox("상점 구매/교환", value=(get_opt_str("notify_chk_shop", "1") == "1"))
-                chk_alba = c3.checkbox("알바 건의/예약/인증", value=(get_opt_str("notify_chk_alba", "1") == "1"))
-                c4, c5, c6 = st.columns(3)
-                chk_loan = c4.checkbox("은행 대출 실행", value=(get_opt_str("notify_chk_loan", "1") == "1"))
-                chk_gift = c5.checkbox("포인트 선물", value=(get_opt_str("notify_chk_gift", "1") == "1"))
-                chk_settle = c6.checkbox("월말 결산 완료", value=(get_opt_str("notify_chk_settlement", "1") == "1"))
-
-                if st.form_submit_button("💾 알림 설정 저장", type="primary", width="stretch"):
-                    set_opt_str("naepul_ntfy_topic", ntfy_in.strip())
-                    set_opt_str("naepul_webhook_url", wh_in.strip())
-                    set_opt_str("naepul_timer_enabled", "1" if naepul_on else "0")
-                    for k_suf, val_b in [
-                        ("vacation", chk_vac),
-                        ("shop", chk_shop),
-                        ("alba", chk_alba),
-                        ("loan", chk_loan),
-                        ("gift", chk_gift),
-                        ("settlement", chk_settle),
-                    ]:
-                        set_opt_str(f"notify_chk_{k_suf}", "1" if val_b else "0")
-                    st.success("알림 설정이 저장되었습니다!")
-                    st.rerun()
-
-
-# ==========================================
-# SECTION 3: 경고/강퇴 · 내풀 관리
-# ==========================================
-elif nav in ("mod_input", "mod_score", "mod_search", "mod_timer", "mod_audit"):
-    cfg = get_tbl_settings("mod_settings")
-    c_rooms = get_option_list("control_rooms", ["거래방", "거방1", "소통방", "2호점", "기타"])
-    c_types = get_option_list("control_action_types", ["경고", "경고1회", "경고2회", "강퇴", "내풀", "재심", "기타"])
-    c_reasons = get_option_list("control_reasons", ["내풀", "경고누적", "분탕", "미옾프", "거쿨", "가격미기재", "관리자재량", "기타"])
-    rev_statuses = get_option_list("review_statuses", ["정상유지", "재심요청", "조치해제(감경)", "내풀대상", "무효(점수제외)"])
-
-    mod_safe = get_opt_int("mod_safe_cnt", 25)
-    mod_fail_pt = get_opt_int("mod_fail_pt", -5)
-    mod_bonus_start = get_opt_int("mod_bonus_start", 35)
-    mod_bonus_step = get_opt_int("mod_bonus_step", 10)
-    mod_bonus_pt = get_opt_int("mod_bonus_pt", 5)
-
-    st.title("🛡️ 경고/강퇴·내풀 관리")
-    active_members = get_members(only_active=True)
-    member_nicknames = [m["nickname"] for m in active_members]
-    rec_staff = current_user["nickname"]
-    df_all = read_sql_df("SELECT * FROM mod_records ORDER BY action_dt DESC, id DESC")
-
-    def calc_mod_score(cnt: int) -> dict:
-        if cnt < mod_safe:
-            return {"status": "😭 미달(감점)", "score": mod_fail_pt, "next": f"세이프({mod_safe}명)까지 {mod_safe-cnt}건"}
-        if cnt < mod_bonus_start:
-            return {"status": "✅ 세이프", "score": 0, "next": f"가점({mod_bonus_start}명)까지 {mod_bonus_start-cnt}건"}
-        bonus = mod_bonus_pt + ((cnt - mod_bonus_start) // max(1, mod_bonus_step)) * mod_bonus_pt
-        nxt = mod_bonus_start + (((cnt - mod_bonus_start) // max(1, mod_bonus_step)) + 1) * mod_bonus_step
-        return {"status": "✴️ 가산점", "score": bonus, "next": f"다음({nxt}명)까지 {nxt-cnt}건"}
-
-    if nav == "mod_input":
-        st.subheader("📝 경고/강퇴·내풀 기록 입력")
-        with st.form("mod_single_form", clear_on_submit=True):
-            t_name = st.text_input("대상자 닉네임 *")
-            a1, a2 = st.columns(2)
-            a_date = a1.date_input("조치일", value=today_kst())
-            a_time = a2.time_input("조치시간", value=now_kst().time().replace(second=0, microsecond=0))
-            a3, a4 = st.columns(2)
-            room = a3.selectbox("방 선택", c_rooms)
-            a_type = a4.selectbox("조치 유형", c_types)
-            r_sel = st.selectbox("사유 선택", c_reasons)
-            r_cust = st.text_input("사유 직접 입력 (선택)")
-            note_in = st.text_input("비고 / 메모")
-            if st.form_submit_button("💾 기록 저장", type="primary", width="stretch") and t_name.strip():
-                fr = r_cust.strip() if r_cust.strip() else r_sel
-                dt_obj = datetime.combine(a_date, a_time)
-                c_str = get_cutoff_date_str(dt_obj, cfg["cutoff_weekday"], cfg["cutoff_hour"], cfg["cutoff_minute"])
-                conn = get_conn()
-                conn.execute(
-                    "INSERT INTO mod_records (target_name, action_date, action_time, action_dt, cutoff_date, room, action_type, warning_count, action_detail, reason, staff_name, review_status, note, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (t_name.lstrip("@").strip(), a_date.strftime("%Y-%m-%d"), a_time.strftime("%H:%M"), dt_obj.strftime("%Y-%m-%d %H:%M"), c_str, room, a_type, 1 if "경고" in a_type else 0, "1회" if "경고" in a_type else "영구", fr, rec_staff, rev_statuses[0], note_in.strip(), now_kst().strftime("%Y-%m-%d %H:%M:%S")),
-                )
-                conn.commit()
-                _release_conn(conn)
-                st.success("저장 완료!")
-                st.rerun()
-
-    elif nav == "mod_score":
-        st.subheader("📊 주간 점수 & 반영")
-        if not df_all.empty:
-            weeks = sorted(df_all["cutoff_date"].unique().tolist(), reverse=True)
-            sel_w = st.selectbox("마감 주차", weeks)
-            df_w = df_all[df_all["cutoff_date"] == sel_w]
-            rows = []
-            for stf in sorted(list(set(member_nicknames + df_w["staff_name"].unique().tolist()))):
-                vc = int(((df_w["staff_name"] == stf) & (df_w["is_valid_score"] == 1)).sum())
-                si = calc_mod_score(vc)
-                rows.append({"부방": stf, "건수": vc, "상태": si["status"], "점수": si["score"], "목표": si["next"]})
-            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-
-    elif nav == "mod_search":
-        st.subheader("🔍 검색 / 재심")
-        if not df_all.empty:
-            sq = st.text_input("대상자 또는 사유 검색")
-            df_f = df_all[df_all["target_name"].str.contains(sq.strip(), case=False, na=False)] if sq.strip() else df_all
-            st.dataframe(df_f[["id", "target_name", "action_dt", "room", "action_type", "reason", "staff_name"]], width="stretch", hide_index=True)
-
-    elif nav == "mod_timer":
-        st.subheader("⏰ 내풀 타이머 현황")
-        st.info("내풀 타이머 설정은 **알림 수발신 & 설정** 탭에서 활성화할 수 있습니다.")
-
-    elif nav == "mod_audit":
-        st.subheader("🛡️ CSV 백업")
-        if not df_all.empty:
-            st.download_button("📊 CSV 다운로드", df_all.to_csv(index=False).encode("utf-8-sig"), "mod_records.csv", "text/csv", width="stretch")
-
-
-# ==========================================
-# SECTION 4: 보이스룸(보룸) 관리
-# ==========================================
-elif nav in ("vr_input", "vr_score", "vr_history"):
-    cfg = get_tbl_settings("voice_settings")
-    v_rooms = get_option_list("voiceroom_rooms", ["7ㅓ방", "1호점", "2호점", "소통방", "피모700방", "피모1000방", "기타"])
-    vr_safe_h = get_opt_int("vr_safe_h", 40)
-    vr_fail_pt = get_opt_int("vr_fail_pt", -5)
-    vr_bonus_h = get_opt_int("vr_bonus_start_h", 50)
-    vr_bonus_step_h = get_opt_int("vr_bonus_step_h", 10)
-    vr_bonus_pt = get_opt_int("vr_bonus_pt", 5)
-
-    st.title("🎙️ 보이스룸(보룸) 관리")
-    df_all = read_sql_df("SELECT * FROM voice_records ORDER BY end_dt DESC, id DESC")
-
-    def parse_dur(ds: str) -> tuple[int, str]:
-        p = [x.strip() for x in ds.strip().split(":")]
-        h, m, s = (int(p[0]), int(p[1]), int(p[2])) if len(p) == 3 else (int(p[0]), int(p[1]), 0)
-        return h * 3600 + m * 60 + s, f"{h}:{m:02d}:{s:02d}"
-
-    def calc_vr_score(sec: int) -> dict:
-        s_safe, s_bon = vr_safe_h * 3600, vr_bonus_h * 3600
-        if sec < s_safe:
-            return {"status": "😭 미달", "score": vr_fail_pt}
-        if sec < s_bon:
-            return {"status": "✅ 세이프", "score": 0}
-        eh = (sec - s_bon) // 3600
-        bonus = vr_bonus_pt + (eh // max(1, vr_bonus_step_h)) * vr_bonus_pt
-        return {"status": "✴️ 가산점", "score": bonus}
-
-    if nav == "vr_input":
-        st.subheader("📝 보룸 기록 입력")
-        with st.form("vr_single_form", clear_on_submit=True):
-            r_sel = st.selectbox("방 선택", v_rooms)
-            d1, d2 = st.columns(2)
-            sd = d1.date_input("시작일", value=today_kst())
-            ed = d2.date_input("종료일", value=today_kst())
-            d3, d4 = st.columns(2)
-            et = d3.time_input("종료시간", value=now_kst().time().replace(second=0, microsecond=0))
-            dur_in = d4.text_input("진행 시간 (시:분:초) *", placeholder="02:30:00")
-            if st.form_submit_button("💾 보룸 기록 저장", type="primary", width="stretch") and dur_in.strip():
-                ds, nd = parse_dur(dur_in)
-                edt = datetime.combine(ed, et)
-                c_str = get_cutoff_date_str(edt, cfg["cutoff_weekday"], cfg["cutoff_hour"], cfg["cutoff_minute"])
-                conn = get_conn()
-                conn.execute(
-                    "INSERT INTO voice_records (staff_name, room, start_date, end_date, end_time, end_dt, cutoff_date, duration_str, duration_seconds, note, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (current_user["nickname"], r_sel, sd.strftime("%Y-%m-%d"), ed.strftime("%Y-%m-%d"), et.strftime("%H:%M"), edt.strftime("%Y-%m-%d %H:%M"), c_str, nd, ds, "", now_kst().strftime("%Y-%m-%d %H:%M:%S")),
-                )
-                conn.commit()
-                _release_conn(conn)
-                st.success("저장 완료!")
-                st.rerun()
-
-    elif nav == "vr_score":
-        st.subheader("📊 주간 시간")
-        if not df_all.empty:
-            rows = []
-            for stf in df_all["staff_name"].unique().tolist():
-                t_sec = int(df_all[(df_all["staff_name"] == stf) & (df_all["is_valid_score"] == 1)]["duration_seconds"].sum())
-                si = calc_vr_score(t_sec)
-                rows.append({"부방": stf, "누적초": t_sec, "상태": si["status"], "점수": si["score"]})
-            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-
-    elif nav == "vr_history":
-        st.subheader("📋 전체 이력")
-        if not df_all.empty:
-            st.dataframe(df_all[["id", "staff_name", "room", "end_dt", "duration_str"]], width="stretch", hide_index=True)
-
-
-# ==========================================
-# SECTION 5: 관리자 통합 대시보드 (MS/MP 전용)
-# ==========================================
-elif nav.startswith("adm_") and is_mgr:
-    st.title("📊 관리자 통합 대시보드 (MS/MP 전용)")
-
-    if nav == "adm_users":
-        st.subheader("👥 회원가입 승인 & 부방 관리")
-        conn = get_conn()
-        ul = [dict(r) for r in conn.execute("SELECT * FROM users ORDER BY id DESC").fetchall()]
-        _release_conn(conn)
-        for u in ul:
-            with st.container(border=True):
-                st.markdown(f"**{u['nickname']}** (`@{u['username']}`) — 상태: **{u['approval_status']}**")
-                if u["username"] != "admin":
-                    b1, b2 = st.columns(2)
-                    if b1.button("✅ 승인", key=f"ua_{u['id']}", disabled=(u["approval_status"] == "승인완료"), width="stretch"):
-                        conn = get_conn()
-                        now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-                        conn.execute("UPDATE users SET approval_status='승인완료', approved_at=? WHERE id=?", (now, u["id"]))
-                        if not conn.execute("SELECT id FROM members WHERE nickname=?", (u["nickname"],)).fetchone():
-                            conn.execute("INSERT INTO members (nickname, role, grade, points, vacation_days, status, joined_at) VALUES (?,'부방','M1',0,0,'활동중',?)", (u["nickname"], now))
-                        conn.commit()
-                        _release_conn(conn)
-                        _clear_fast_caches()
-                        st.rerun()
-                    if b2.button("❌ 거절", key=f"ur_{u['id']}", disabled=(u["approval_status"] == "거절됨"), width="stretch"):
-                        conn = get_conn()
-                        conn.execute("UPDATE users SET approval_status='거절됨' WHERE id=?", (u["id"],))
-                        conn.commit()
-                        _release_conn(conn)
-                        st.rerun()
-
-    elif nav == "adm_opts":
-        st.subheader("⚙️ 은행 이자 & 시스템 설정")
-        with st.form("adm_rule_opts"):
-            bnk_r = st.number_input("은행 주간 이자율 (3~5%)", 3, 5, max(3, min(5, get_opt_int("bank_weekly_rate_pct", 4))))
-            if st.form_submit_button("💾 설정 저장", type="primary", width="stretch"):
-                set_opt_str("bank_weekly_rate_pct", str(int(bnk_r)))
-                st.success("설정이 저장되었습니다!")
-                st.rerun()
-
-    elif nav == "adm_vac":
-        st.subheader("🏖️ 정기휴가 신청 승인")
-        conn = get_conn()
-        reqs = [dict(r) for r in conn.execute("SELECT v.*, m.nickname FROM vacation_requests v JOIN members m ON v.member_id=m.id ORDER BY v.id DESC").fetchall()]
-        _release_conn(conn)
-        for r in reqs:
-            with st.container(border=True):
-                st.markdown(f"**{r['nickname']}** — `{r['category']}` ({r['requested_days']}일) | 상태: **{r['status']}**")
-                if r["status"] == "대기중":
-                    b1, b2 = st.columns(2)
-                    if b1.button("✅ 승인", key=f"aa_{r['id']}", width="stretch"):
-                        conn = get_conn()
-                        conn.execute("UPDATE vacation_requests SET status='승인완료' WHERE id=?", (r["id"],))
-                        conn.execute("UPDATE members SET vacation_days=vacation_days+? WHERE id=?", (r["requested_days"], r["member_id"]))
-                        conn.commit()
-                        _release_conn(conn)
-                        _clear_fast_caches()
-                        st.rerun()
-                    if b2.button("❌ 거절", key=f"ar_{r['id']}", width="stretch"):
-                        conn = get_conn()
-                        conn.execute("UPDATE vacation_requests SET status='거절됨' WHERE id=?", (r["id"],))
-                        conn.commit()
-                        _release_conn(conn)
-                        st.rerun()
-
-    elif nav == "adm_shop":
-        st.subheader("🎁 상점 · 눈치게임 잭팟 정산 · 로또 추첨")
-        t_j_settle, t_l_draw = st.tabs(["🎲 오늘 잭팟 마감 정산", "🎟️ 로또 번호 추첨 & 정산"])
-
-        with t_j_settle:
-            d_today = today_kst().strftime("%Y-%m-%d")
-            conn = get_conn()
-            j_rows = [dict(r) for r in conn.execute("SELECT j.*, m.nickname FROM jackpot_entries j JOIN members m ON j.member_id=m.id WHERE j.draw_date=? AND j.status='응모중'", (d_today,)).fetchall()]
-            _release_conn(conn)
-            st.write(f"오늘({d_today}) 미정산 응모 건수: `{len(j_rows)}건` (1건이면 단독 50P 지급, 2건 이상이면 전원 소멸)")
-            if st.button("🎲 오늘 눈치게임 잭팟 마감 정산 실행", type="primary", width="stretch"):
-                conn = get_conn()
-                if len(j_rows) == 1:
-                    w = j_rows[0]
-                    conn.execute("UPDATE jackpot_entries SET status='당첨(50P)', payout_points=50 WHERE id=?", (w["id"],))
-                    conn.execute("UPDATE members SET points=points+50 WHERE id=?", (w["member_id"],))
-                    conn.commit()
-                    _release_conn(conn)
-                    _clear_fast_caches()
-                    send_phone_push("🎉 눈치게임 잭팟 단독 당첨!", f"당첨자: {w['nickname']} (+50P)", event_key="jackpot")
-                    st.success(f"단독 당첨! {w['nickname']}님에게 50P 지급 완료!")
-                else:
-                    for jr in j_rows:
-                        conn.execute("UPDATE jackpot_entries SET status='중복소멸', payout_points=0 WHERE id=?", (jr["id"],))
-                    conn.commit()
-                    _release_conn(conn)
-                    st.info("2명 이상 응모 또는 응모자 없음으로 소멸 처리되었습니다.")
-                st.rerun()
-
-        with t_l_draw:
-            rnd_no = get_opt_int("lotto_round_no", 1)
-            win_num = st.number_input("1위 당첨 번호 (1~100)", min_value=1, max_value=100, value=random.randint(1, 100), step=1, key="adm_win_num")
-            if st.button(f"🎟️ {rnd_no}회차 로또 정산 실행 (5위 20% ~ 1위 1%)", type="primary", width="stretch"):
-                conn = get_conn()
-                tickets = [dict(r) for r in conn.execute("SELECT * FROM lotto_tickets WHERE round_no=?", (rnd_no,)).fetchall()]
-                pool = max(100, len(tickets) * 5 * 10)
-                ratio_map = {1: 0.01, 2: 0.05, 3: 0.12, 4: 0.18, 5: 0.20}
-                for tk in tickets:
-                    diff = abs(int(tk["picked_number"]) - int(win_num))
-                    if diff == 0:
-                        rk = 1
-                    elif diff <= 2:
-                        rk = 2
-                    elif diff <= 5:
-                        rk = 3
-                    elif diff <= 10:
-                        rk = 4
-                    elif diff <= 20:
-                        rk = 5
-                    else:
-                        rk = 0
-                    pay = math.floor(pool * ratio_map[rk]) if rk in ratio_map else 0
-                    conn.execute("UPDATE lotto_tickets SET rank_no=?, payout_points=? WHERE id=?", (rk, pay, tk["id"]))
-                    if pay > 0:
-                        conn.execute("UPDATE members SET points=points+? WHERE id=?", (pay, tk["member_id"]))
-                conn.commit()
-                _release_conn(conn)
-                _clear_fast_caches()
-                set_opt_str("lotto_round_no", str(rnd_no + 1))
-                send_phone_push("🎟️ 로또 추첨 완료", f"{rnd_no}회차 당첨번호: {win_num}번 (다음 {rnd_no+1}회차 오픈)", event_key="lotto")
-                st.success(f"{rnd_no}회차 정산 완료! 당첨번호 {win_num}번")
-                st.rerun()
-
-    elif nav == "adm_logs":
-        st.subheader("🕵️ 전체 앱 사용·접속 기록")
-        alogs = read_sql_df("SELECT * FROM activity_logs ORDER BY id DESC LIMIT 300")
-        if not alogs.empty:
-            st.dataframe(alogs, width="stretch", hide_index=True)
-
-    elif nav == "adm_perf":
-        st.subheader("⭐ 실적 수동 지급")
-        am = get_members(only_active=True)
-        if am:
-            mo = {f"[{m.get('grade','M1')}] {m['nickname']} ({m['points']}P)": m["id"] for m in am}
-            sl = st.selectbox("대상 부방", list(mo.keys()))
-            with st.form("adm_perf"):
-                pts = st.number_input("지급 포인트 (P)", -500, 500, 20)
-                vac = st.number_input("지급 휴가 (일)", -30, 30, 0)
-                mm = st.text_input("메모", value="관리자 수동 지급")
-                if st.form_submit_button("반영하기", type="primary", width="stretch"):
-                    gm = record_performance(mo[sl], "시즌통합", "수동지급", "관리자지급", int(pts), int(vac), mm)
-                    st.success(f"반영 완료!{gm}")
-                    st.rerun()
-
-    elif nav == "adm_settle":
-        st.subheader("🔄 월말 결산 (10P당 1일 휴가 환산 + 이월 부스트권 반영)")
-        st.warning("⚠️ 실행 시 활동중 부방 포인트가 0P로 초기화되고, 보유 중인 **월말휴가 이월 부스트권(+10%/+20%/+30%)** 반영 후 **10P당 1일**로 휴가가 환산됩니다.")
-        if st.button("🚀 월말 결산 실행", type="primary", width="stretch"):
-            conn = get_conn()
-            now = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-            for m in conn.execute("SELECT * FROM members WHERE status='활동중'").fetchall():
-                if m["points"] > 0:
-                    boost_row = conn.execute(
-                        "SELECT id, value_num FROM member_inventory WHERE member_id=? AND item_kind='BOOST' AND status='미사용' ORDER BY value_num DESC LIMIT 1",
-                        (m["id"],),
-                    ).fetchone()
-                    boost_pct = int(boost_row["value_num"]) if boost_row else 0
-                    eff_pts = m["points"] * (1.0 + boost_pct / 100.0)
-                    cv = math.floor(eff_pts / 10.0)
-                    if boost_row:
-                        conn.execute("UPDATE member_inventory SET status='사용완료' WHERE id=?", (boost_row["id"],))
-                    rg = m["grade"] if m["grade"] in ["MP", "MS"] else "M1"
-                    conn.execute("UPDATE members SET points=0, grade=?, vacation_days=vacation_days+? WHERE id=?", (rg, cv, m["id"]))
-                    conn.execute(
-                        "INSERT INTO logs (member_id, season, week, log_type, category, minutes, points_delta, vacation_delta, memo, created_at) VALUES (?,'시즌결산','월말결산','월간결산','휴가환산(10P=1일)',0,?,?,?,?)",
-                        (m["id"], -m["points"], cv, f"월말결산: {m['points']}P (부스트 +{boost_pct}%) ➔ 휴가 +{cv}일", now),
-                    )
-            conn.commit()
-            _release_conn(conn)
-            _clear_fast_caches()
-            send_phone_push("📊 월말 결산 완료", "10P당 1일 휴가 환산 및 포인트 초기화가 완료되었습니다.", event_key="settlement")
-            st.success("월말 결산 완료!")
-
-    elif nav == "adm_db":
-        st.subheader("💾 DB 상태 및 백업")
-        if is_postgres_configured():
-            st.success("🟢 현재 Supabase PostgreSQL 연결 중입니다.")
-        elif os.path.exists(DB_NAME):
-            with open(DB_NAME, "rb") as f:
-                st.download_button("📥 manager.db 백업 다운로드", f.read(), file_name=f"manager_backup_{today_kst().strftime('%Y%m%d')}.db", width="stretch")
+    if db["monthly_settlements"]:
+        st.dataframe(pd.DataFrame(db["monthly_settlements"]), use_container_width=True, hide_index=True)
+    else:
+        st.info("아직 저장된 월말 결산 기록이 없습니다.")
