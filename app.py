@@ -1008,14 +1008,72 @@ def init_db():
         _release_conn(conn)
 
 
-@st.cache_resource(show_spinner=False)
-def _run_init_db_once(db_mode_key: str):
-    init_db()
-    return True
+REQUIRED_TABLES = (
+    "admins",
+    "members",
+    "users",
+    "system_options",
+    "vacation_rule_items",
+    "activity_logs",
+    "logs",
+    "shop_items",
+    "shop_orders",
+    "member_inventory",
+    "vacation_requests",
+    "mod_records",
+    "mod_settings",
+    "mod_score_sync_log",
+    "voice_records",
+    "voice_settings",
+    "voice_score_sync_log",
+    "suggestion_box",
+    "site_chat_messages",
+    "alba_jobs",
+    "bank_accounts",
+    "savings_plans",
+    "bank_loans",
+    "jackpot_entries",
+    "lotto_tickets",
+)
+
+
+def _missing_required_tables() -> list[str]:
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        if is_postgres_configured():
+            cur.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+            )
+            existing = {str(r["table_name"]) for r in cur.fetchall()}
+        else:
+            cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            existing = {str(r["name"]) for r in cur.fetchall()}
+        return [t for t in REQUIRED_TABLES if t not in existing]
+    finally:
+        _release_conn(conn)
+
+
+def ensure_schema_ready(force: bool = False):
+    mode_key = "pg" if is_postgres_configured() else "sq"
+    if not force and st.session_state.get("_schema_verified_mode") == mode_key:
+        return
+    try:
+        missing = _missing_required_tables()
+        if force or missing:
+            init_db()
+            _clear_fast_caches()
+            missing_after = _missing_required_tables()
+            if missing_after:
+                st.session_state["db_status_msg"] = f"테이블 생성 미완료: {', '.join(missing_after)}"
+                return
+        st.session_state["_schema_verified_mode"] = mode_key
+    except Exception as err:
+        st.session_state["db_status_msg"] = f"DB 초기화 경고: {err}"
 
 
 try:
-    _run_init_db_once("pg" if is_postgres_configured() else "sq")
+    ensure_schema_ready(force=False)
 except Exception as _init_err:
     st.session_state["db_status_msg"] = f"DB 초기화 경고: {_init_err}"
 
@@ -1630,6 +1688,7 @@ with st.sidebar:
                 st.session_state.nav_key = key
                 st.rerun()
 
+ensure_schema_ready(force=False)
 nav = st.session_state.nav_key
 
 
@@ -2795,8 +2854,17 @@ elif nav.startswith("adm_") and is_mgr:
 
     elif nav == "adm_db":
         st.subheader("💾 DB 상태 및 백업")
+        missing_now = _missing_required_tables()
+        if missing_now:
+            st.warning(f"⚠️ 누락된 테이블 감지: {', '.join(missing_now)}")
+        else:
+            st.success("✅ 필수 테이블 25개 모두 정상 존재합니다.")
+        if st.button("🛠️ DB 테이블 생성/복구 실행", type="primary", use_container_width=True):
+            st.session_state.pop("_schema_verified_mode", None)
+            ensure_schema_ready(force=True)
+            st.rerun()
         if is_postgres_configured():
-            st.success("🟢 현재 Supabase PostgreSQL 연결 중입니다.")
+            st.info("🟢 현재 Supabase PostgreSQL 연결 중입니다.")
         elif os.path.exists(DB_NAME):
             with open(DB_NAME, "rb") as f:
                 st.download_button("📥 manager.db 백업 다운로드", f.read(), file_name=f"manager_backup_{today_kst().strftime('%Y%m%d')}.db", use_container_width=True)
