@@ -1328,11 +1328,17 @@ def send_phone_push(title: str, message: str, event_key: str | None = None) -> t
 
     if ntfy_topic:
         try:
-            clean_title = str(title).replace("\r", " ").replace("\n", " ")
+            clean_title = str(title).replace("\r", " ").replace("\n", " ").strip()
+            # HTTP headers in urllib/http.client use latin-1; encode non-latin-1 chars safely
+            try:
+                clean_title.encode("latin-1")
+                hdr_title = clean_title
+            except UnicodeEncodeError:
+                hdr_title = clean_title.encode("utf-8").decode("latin-1", errors="ignore")
             req = urllib.request.Request(
                 f"https://ntfy.sh/{ntfy_topic}",
                 data=message.encode("utf-8"),
-                headers={"Title": clean_title, "Priority": "high", "Tags": "bell"},
+                headers={"Title": hdr_title or "Notification", "Priority": "high", "Tags": "bell"},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=5):
@@ -2221,6 +2227,7 @@ elif nav == "bank_system":
 
     st.title("🏦 부방 은행 (저축 · 적금 · 대출 · 포인트 선물)")
     wk_rate = max(3, min(5, get_opt_int("bank_weekly_rate_pct", 4)))
+    gift_fee_pct = max(0, min(50, get_opt_int("gift_fee_pct", 10)))
     conn = get_conn()
     try:
         acc = conn.execute("SELECT * FROM bank_accounts WHERE member_id=?", (mid,)).fetchone()
@@ -2336,17 +2343,42 @@ elif nav == "bank_system":
         others = [m for m in get_members(only_active=True) if m["id"] != mid]
         if others:
             g_map = {f"[{m.get('grade','M1')}] {m['nickname']}": m["id"] for m in others}
-            target_gid = g_map[st.selectbox("선물 받을 부방", list(g_map.keys()), key="gift_to")]
+            target_label = st.selectbox("선물 받을 부방", list(g_map.keys()), key="gift_to")
+            target_gid = g_map[target_label]
             g_amt = st.number_input("선물 포인트 (P)", min_value=1, max_value=10000, value=10, step=1, key="gift_amt")
+            fee_pts = math.floor(int(g_amt) * gift_fee_pct / 100.0)
+            recv_pts = max(0, int(g_amt) - fee_pts)
+            st.caption(f"💸 선물 수수료율 **{gift_fee_pct}%** 적용: 발신 **`{int(g_amt)}P`** 차감 / 수수료 **`{fee_pts}P`** / 상대 수령 **`{recv_pts}P`**")
             if st.button("🎁 포인트 선물 보내기", type="primary", use_container_width=True):
-                ok, msg = adjust_member_points(mid, -int(g_amt), "시즌통합", "은행", "포인트선물발신", f"선물 발신 {g_amt}P")
-                if ok:
-                    adjust_member_points(target_gid, int(g_amt), "시즌통합", "은행", "포인트선물수신", f"{current_user['nickname']}님으로부터 선물 +{g_amt}P")
-                    send_phone_push("🎁 포인트 선물", f"{current_user['nickname']} ➔ {g_amt}P 선물", event_key="gift")
-                    st.success(f"{g_amt}P 선물 완료!")
-                    st.rerun()
+                if recv_pts <= 0:
+                    st.error("수수료 차감 후 수령 포인트가 0P 이하라 선물을 보낼 수 없습니다.")
                 else:
-                    st.error(msg)
+                    ok, msg = adjust_member_points(
+                        mid,
+                        -int(g_amt),
+                        "시즌통합",
+                        "은행",
+                        "포인트선물발신",
+                        f"선물 발신 {g_amt}P (수수료 {fee_pts}P, 수령 {recv_pts}P)",
+                    )
+                    if ok:
+                        adjust_member_points(
+                            target_gid,
+                            recv_pts,
+                            "시즌통합",
+                            "은행",
+                            "포인트선물수신",
+                            f"{current_user['nickname']}님으로부터 선물 +{recv_pts}P (원금 {g_amt}P, 수수료 {fee_pts}P)",
+                        )
+                        send_phone_push(
+                            "🎁 포인트 선물",
+                            f"{current_user['nickname']} ➔ {target_label}: {g_amt}P 발신 (수수료 {fee_pts}P / 수령 {recv_pts}P)",
+                            event_key="gift",
+                        )
+                        st.success(f"{g_amt}P 선물 완료! (수수료 {fee_pts}P 차감, 상대 {recv_pts}P 수령)")
+                        st.rerun()
+                    else:
+                        st.error(msg)
 
 
 # ==========================================
@@ -2693,12 +2725,83 @@ elif nav.startswith("adm_") and is_mgr:
                         st.rerun()
 
     elif nav == "adm_opts":
-        st.subheader("⚙️ 은행 이자 & 시스템 설정")
+        st.subheader("⚙️ 전체 항목 · 점수 · 규칙 설정")
         with st.form("adm_rule_opts"):
-            bnk_r = st.number_input("은행 주간 이자율 (3~5%)", 3, 5, max(3, min(5, get_opt_int("bank_weekly_rate_pct", 4))))
-            if st.form_submit_button("💾 설정 저장", type="primary", use_container_width=True):
+            st.markdown("#### 🏷️ 사이트 타이틀 & 등급 승급 포인트 기준")
+            site_t = st.text_input("사이트 제목", value=get_opt_str("site_title", "오픈채팅 부방 통합 관리"))
+            g1, g2, g3 = st.columns(3)
+            m2_p = g1.number_input("M2 승급 기준 (P)", 0, 10000, get_opt_int("grade_m2", 100), step=10)
+            m3_p = g2.number_input("M3 승급 기준 (P)", 0, 10000, get_opt_int("grade_m3", 200), step=10)
+            m4_p = g3.number_input("M4 승급 기준 (P)", 0, 10000, get_opt_int("grade_m4", 300), step=10)
+
+            st.markdown("#### 🛡️ 경고/강퇴·내풀 점수 규칙 & 항목 목록")
+            mc1, mc2, mc3, mc4, mc5 = st.columns(5)
+            msafe = mc1.number_input("세이프 건수", 0, 1000, get_opt_int("mod_safe_cnt", 25))
+            mfail = mc2.number_input("미달 감점", -500, 0, get_opt_int("mod_fail_pt", -5))
+            mbstart = mc3.number_input("가점 시작", 0, 1000, get_opt_int("mod_bonus_start", 35))
+            mbstep = mc4.number_input("가점 간격", 1, 500, get_opt_int("mod_bonus_step", 10))
+            mbpt = mc5.number_input("가점 점수", 0, 500, get_opt_int("mod_bonus_pt", 5))
+
+            mr1, mr2 = st.columns(2)
+            c_rooms_txt = mr1.text_area("경고/내풀 방 목록 (줄바꿈 구분)", value="\n".join(get_option_list("control_rooms", ["거래방", "거방1", "소통방", "2호점", "기타"])), height=100)
+            c_types_txt = mr2.text_area("조치 유형 목록 (줄바꿈 구분)", value="\n".join(get_option_list("control_action_types", ["경고", "경고1회", "경고2회", "강퇴", "내풀", "재심", "기타"])), height=100)
+            mr3, mr4 = st.columns(2)
+            c_reasons_txt = mr3.text_area("사유 목록 (줄바꿈 구분)", value="\n".join(get_option_list("control_reasons", ["내풀", "경고누적", "분탕", "미옾프", "거쿨", "가격미기재", "관리자재량", "기타"])), height=100)
+            c_rev_txt = mr4.text_area("재심 상태 목록 (줄바꿈 구분)", value="\n".join(get_option_list("review_statuses", ["정상유지", "재심요청", "조치해제(감경)", "내풀대상", "무효(점수제외)"])), height=100)
+
+            st.markdown("#### 🎙️ 보이스룸(보룸) 시간/점수 규칙 & 방 목록")
+            vc1, vc2, vc3, vc4, vc5 = st.columns(5)
+            vsafe = vc1.number_input("세이프 시간(h)", 0, 1000, get_opt_int("vr_safe_h", 40))
+            vfail = vc2.number_input("미달 감점", -500, 0, get_opt_int("vr_fail_pt", -5))
+            vbstart = vc3.number_input("가점 시작(h)", 0, 1000, get_opt_int("vr_bonus_start_h", 50))
+            vbstep = vc4.number_input("가점 간격(h)", 1, 500, get_opt_int("vr_bonus_step_h", 10))
+            vbpt = vc5.number_input("가점 점수", 0, 500, get_opt_int("vr_bonus_pt", 5))
+            v_rooms_txt = st.text_area("보이스룸 방 목록 (줄바꿈 구분)", value="\n".join(get_option_list("voiceroom_rooms", ["7ㅓ방", "1호점", "2호점", "소통방", "피모700방", "피모1000방", "기타"])), height=90)
+
+            st.markdown("#### 🏦 은행 이자·선물 수수료 & 주간 결산 알림 설정")
+            bf1, bf2 = st.columns(2)
+            bnk_r = bf1.number_input("은행 주간 이자율 (3~5%)", 3, 5, max(3, min(5, get_opt_int("bank_weekly_rate_pct", 4))))
+            g_fee = bf2.number_input("포인트 선물 수수료율 (0~50%)", 0, 50, max(0, min(50, get_opt_int("gift_fee_pct", 10))))
+
+            sa1, sa2, sa3, sa4, sa5 = st.columns(5)
+            settle_on = sa1.checkbox("결산 알림 사용", value=(get_opt_str("settlement_alert_enabled", "0") == "1"))
+            settle_wd = sa2.selectbox("결산 요일", list(range(7)), index=max(0, min(6, get_opt_int("settlement_weekday", 4))), format_func=lambda x: WEEKDAY_NAMES[x])
+            settle_h = sa3.number_input("결산 시(0~23)", 0, 23, max(0, min(23, get_opt_int("settlement_hour", 21))))
+            settle_m = sa4.number_input("결산 분(0~59)", 0, 59, max(0, min(59, get_opt_int("settlement_minute", 0))))
+            settle_lead = sa5.number_input("사전 알림(분 전)", 0, 240, max(0, min(240, get_opt_int("settlement_lead_minutes", 0))))
+
+            if st.form_submit_button("💾 전체 설정 저장", type="primary", use_container_width=True):
+                set_opt_str("site_title", site_t.strip() or "오픈채팅 부방 통합 관리")
+                set_opt_str("grade_m2", str(int(m2_p)))
+                set_opt_str("grade_m3", str(int(m3_p)))
+                set_opt_str("grade_m4", str(int(m4_p)))
+
+                set_opt_str("mod_safe_cnt", str(int(msafe)))
+                set_opt_str("mod_fail_pt", str(int(mfail)))
+                set_opt_str("mod_bonus_start", str(int(mbstart)))
+                set_opt_str("mod_bonus_step", str(int(mbstep)))
+                set_opt_str("mod_bonus_pt", str(int(mbpt)))
+                set_opt_str("control_rooms", c_rooms_txt.strip())
+                set_opt_str("control_action_types", c_types_txt.strip())
+                set_opt_str("control_reasons", c_reasons_txt.strip())
+                set_opt_str("review_statuses", c_rev_txt.strip())
+
+                set_opt_str("vr_safe_h", str(int(vsafe)))
+                set_opt_str("vr_fail_pt", str(int(vfail)))
+                set_opt_str("vr_bonus_start_h", str(int(vbstart)))
+                set_opt_str("vr_bonus_step_h", str(int(vbstep)))
+                set_opt_str("vr_bonus_pt", str(int(vbpt)))
+                set_opt_str("voiceroom_rooms", v_rooms_txt.strip())
+
                 set_opt_str("bank_weekly_rate_pct", str(int(bnk_r)))
-                st.success("설정이 저장되었습니다!")
+                set_opt_str("gift_fee_pct", str(int(g_fee)))
+                set_opt_str("settlement_alert_enabled", "1" if settle_on else "0")
+                set_opt_str("settlement_weekday", str(int(settle_wd)))
+                set_opt_str("settlement_hour", str(int(settle_h)))
+                set_opt_str("settlement_minute", str(int(settle_m)))
+                set_opt_str("settlement_lead_minutes", str(int(settle_lead)))
+
+                st.success("전체 설정이 저장되었습니다!")
                 st.rerun()
 
     elif nav == "adm_vac":
