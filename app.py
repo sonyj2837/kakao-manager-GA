@@ -6,11 +6,12 @@ import json
 import os
 import re
 import secrets
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-import psycopg
-from psycopg.rows import dict_row
+import psycopg2
+from psycopg2.extras import RealDictCursor
 import streamlit as st
 
 RULE_KEYWORDS = (
@@ -60,7 +61,7 @@ SAMPLE_VOICEROOM_TEXT = """*** 보룸 메모장 ***
 
 
 # ==========================================
-# 1. 비밀번호 해시 & DB 연결
+# 1. 비밀번호 해시 & DB 연결 (psycopg2)
 # ==========================================
 def hash_password(password: str, salt: Optional[str] = None) -> str:
     salt = salt or secrets.token_hex(16)
@@ -85,8 +86,17 @@ def get_db_url() -> str:
     return str(st.session_state.get("runtime_db_url", "")).strip()
 
 
+@contextmanager
 def get_conn(db_url: str):
-    return psycopg.connect(db_url, row_factory=dict_row, autocommit=False)
+    conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
+    conn.autocommit = False
+    try:
+        yield conn
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db(db_url: str) -> None:
