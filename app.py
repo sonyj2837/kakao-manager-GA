@@ -107,8 +107,12 @@ def init_db(db_url: str) -> None:
         password_hash TEXT NOT NULL,
         display_name TEXT NOT NULL,
         role TEXT NOT NULL DEFAULT 'staff',
+        is_approved BOOLEAN NOT NULL DEFAULT TRUE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE app_users
+        ADD COLUMN IF NOT EXISTS is_approved BOOLEAN NOT NULL DEFAULT TRUE;
 
     CREATE TABLE IF NOT EXISTS sanction_logs (
         id SERIAL PRIMARY KEY,
@@ -144,8 +148,8 @@ def init_db(db_url: str) -> None:
             if not cur.fetchone():
                 cur.execute(
                     """
-                    INSERT INTO app_users (username, password_hash, display_name, role)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO app_users (username, password_hash, display_name, role, is_approved)
+                    VALUES (%s, %s, %s, %s, TRUE)
                     """,
                     ("admin", hash_password("changeme123"), "총괄 관리자", "admin"),
                 )
@@ -340,7 +344,7 @@ def parse_memo_text(
 
 
 # ==========================================
-# 3. DB CRUD (생성, 조회, 수정, 개별/일괄 삭제)
+# 3. DB CRUD (회원가입/승인, 생성, 조회, 수정, 삭제)
 # ==========================================
 def save_logs_to_db(
     db_url: str,
@@ -547,43 +551,97 @@ def clear_all_logs_in_db(db_url: str) -> None:
         conn.commit()
 
 
-def create_user_in_db(db_url: str, username: str, password: str, display_name: str, role: str) -> Tuple[bool, str]:
+def register_user_in_db(
+    db_url: str,
+    username: str,
+    password: str,
+    password_confirm: str,
+    display_name: str,
+    role: str = "staff",
+    is_approved: bool = False,
+) -> Tuple[bool, str]:
     username = username.strip()
-    display_name = display_name.strip() or username
-    if not username or len(password) < 6:
-        return False, "아이디를 입력하고 비밀번호는 6자 이상으로 설정하세요."
+    display_name = display_name.strip()
+
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,20}", username):
+        return False, "아이디는 영문·숫자·밑줄(_) 조합 3~20자로 입력하세요."
+    if not display_name:
+        return False, "닉네임(표시 이름)을 입력하세요."
+    if len(password) < 6:
+        return False, "비밀번호는 6자 이상으로 설정하세요."
+    if password != password_confirm:
+        return False, "비밀번호 확인이 일치하지 않습니다."
 
     with get_conn(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT id FROM app_users WHERE username = %s", (username,))
             if cur.fetchone():
-                return False, "이미 존재하는 아이디입니다."
+                return False, "이미 사용 중인 아이디입니다."
             cur.execute(
                 """
-                INSERT INTO app_users (username, password_hash, display_name, role)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO app_users (username, password_hash, display_name, role, is_approved)
+                VALUES (%s, %s, %s, %s, %s)
                 """,
-                (username, hash_password(password), display_name, role),
+                (username, hash_password(password), display_name, role, is_approved),
             )
         conn.commit()
-    return True, f"계정 '{username}'이 생성되었습니다."
+
+    if is_approved:
+        return True, f"계정 '{username}'이 생성되었습니다."
+    return True, "회원가입 신청이 완료되었습니다. 관리자 승인 후 로그인할 수 있습니다."
 
 
-def authenticate_user_db(db_url: str, username: str, password: str) -> Optional[Dict[str, Any]]:
+def list_users_in_db(db_url: str) -> List[Dict[str, Any]]:
     with get_conn(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT username, password_hash, display_name, role FROM app_users WHERE username = %s",
+                """
+                SELECT id, username, display_name, role, is_approved, created_at
+                FROM app_users
+                ORDER BY is_approved ASC, id ASC
+                """
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+
+def set_user_approval_in_db(db_url: str, user_id: int, approve: bool) -> None:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE app_users SET is_approved = %s WHERE id = %s", (approve, user_id))
+        conn.commit()
+
+
+def delete_user_in_db(db_url: str, user_id: int) -> None:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM app_users WHERE id = %s AND username != 'admin'", (user_id,))
+        conn.commit()
+
+
+def authenticate_user_db(db_url: str, username: str, password: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT username, password_hash, display_name, role, is_approved
+                FROM app_users
+                WHERE username = %s
+                """,
                 (username.strip(),),
             )
             row = cur.fetchone()
-            if row and verify_password(password, row["password_hash"]):
-                return {
+            if not row or not verify_password(password, row["password_hash"]):
+                return None, "아이디 또는 비밀번호가 올바르지 않습니다."
+            if not row.get("is_approved", True):
+                return None, "관리자 승인 대기 중인 계정입니다. 승인 후 로그인해 주세요."
+            return (
+                {
                     "username": row["username"],
                     "name": row["display_name"],
                     "role": row["role"],
-                }
-    return None
+                },
+                "",
+            )
 
 
 def build_user_counts(sanctions: List[Dict[str, Any]], voicerooms: List[Dict[str, Any]]) -> List[dict]:
@@ -638,13 +696,13 @@ def build_selectable_rows(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 # ==========================================
-# 4. 로그인 화면
+# 4. 로그인 & 회원가입 화면
 # ==========================================
-def render_login(db_url: str) -> bool:
+def render_auth_screen(db_url: str) -> bool:
     if st.session_state.get("authenticated"):
         return True
 
-    st.title("🔐 Supabase 연동 메모장 시스템 로그인")
+    st.title("🔐 Supabase 연동 메모장 시스템")
 
     if not db_url:
         st.warning("Supabase `DATABASE_URL`이 설정되지 않았습니다. `.streamlit/secrets.toml`에 넣거나 아래에 임시 입력해 주세요.")
@@ -660,21 +718,48 @@ def render_login(db_url: str) -> bool:
         st.error(f"Supabase 연결 또는 테이블 초기화 실패: {exc}")
         return False
 
-    with st.form("login_form"):
-        username = st.text_input("아이디", placeholder="예: admin")
-        password = st.text_input("비밀번호", type="password")
-        submitted = st.form_submit_button("로그인", use_container_width=True)
+    login_tab, signup_tab = st.tabs(["🔑 로그인", "📝 회원가입"])
 
-    if submitted:
-        user = authenticate_user_db(db_url, username, password)
-        if user:
-            st.session_state["authenticated"] = True
-            st.session_state["username"] = user["username"]
-            st.session_state["user_name"] = user["name"]
-            st.session_state["role"] = user["role"]
-            st.rerun()
-        else:
-            st.error("아이디 또는 비밀번호가 올바르지 않습니다.")
+    with login_tab:
+        with st.form("login_form"):
+            username = st.text_input("아이디", placeholder="예: admin")
+            password = st.text_input("비밀번호", type="password")
+            submitted = st.form_submit_button("로그인", use_container_width=True)
+
+        if submitted:
+            user, err_msg = authenticate_user_db(db_url, username, password)
+            if user:
+                st.session_state["authenticated"] = True
+                st.session_state["username"] = user["username"]
+                st.session_state["user_name"] = user["name"]
+                st.session_state["role"] = user["role"]
+                st.rerun()
+            else:
+                st.error(err_msg)
+
+    with signup_tab:
+        st.caption("회원가입 신청 후 관리자 승인(`admin` 계정)이 완료되면 로그인할 수 있습니다.")
+        with st.form("signup_form"):
+            reg_username = st.text_input("아이디 (영문/숫자/_ 3~20자)")
+            reg_display_name = st.text_input("닉네임 (표시 이름)")
+            reg_password = st.text_input("비밀번호 (6자 이상)", type="password")
+            reg_password_confirm = st.text_input("비밀번호 확인", type="password")
+            reg_submitted = st.form_submit_button("회원가입 신청", type="primary", use_container_width=True)
+
+        if reg_submitted:
+            ok, msg = register_user_in_db(
+                db_url=db_url,
+                username=reg_username,
+                password=reg_password,
+                password_confirm=reg_password_confirm,
+                display_name=reg_display_name,
+                role="staff",
+                is_approved=False,
+            )
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
 
     return False
 
@@ -683,7 +768,7 @@ def main():
     st.set_page_config(page_title="Supabase 메모장 파서 · 수정/일괄삭제 · 개수 추리기", layout="wide")
     db_url = get_db_url()
 
-    if not render_login(db_url):
+    if not render_auth_screen(db_url):
         return
 
     init_db(db_url)
@@ -695,19 +780,58 @@ def main():
                 st.session_state.pop(key, None)
             st.rerun()
 
-        st.divider()
-        st.subheader("👤 운영진 계정 추가")
-        with st.form("add_user_form"):
-            new_user = st.text_input("새 아이디")
-            new_pw = st.text_input("새 비밀번호(6자 이상)", type="password")
-            new_name = st.text_input("표시 이름")
-            new_role = st.selectbox("권한", ["staff", "admin"])
-            add_btn = st.form_submit_button("계정 생성", use_container_width=True)
-        if add_btn:
-            ok, msg = create_user_in_db(db_url, new_user, new_pw, new_name, new_role)
-            (st.success if ok else st.error)(msg)
-
         if st.session_state.get("role") == "admin":
+            st.divider()
+            st.subheader("👥 회원 승인 및 계정 관리")
+            all_db_users = list_users_in_db(db_url)
+            pending_users = [u for u in all_db_users if not u.get("is_approved", True)]
+            if pending_users:
+                st.warning(f"승인 대기 회원: {len(pending_users)}명")
+                for pu in pending_users:
+                    col_a, col_b, col_c = st.columns([2, 1, 1])
+                    col_a.write(f"**{pu['display_name']}** (`{pu['username']}`)")
+                    if col_b.button("승인", key=f"approve_{pu['id']}"):
+                        set_user_approval_in_db(db_url, pu["id"], True)
+                        st.rerun()
+                    if col_c.button("거절", key=f"reject_{pu['id']}"):
+                        delete_user_in_db(db_url, pu["id"])
+                        st.rerun()
+            else:
+                st.caption("승인 대기 중인 회원이 없습니다.")
+
+            with st.expander("전체 회원 목록 / 삭제"):
+                for u in all_db_users:
+                    status_label = "승인됨" if u.get("is_approved", True) else "대기중"
+                    u_c1, u_c2 = st.columns([3, 1])
+                    u_c1.write(f"{u['display_name']} (`{u['username']}`) · {u['role']} · {status_label}")
+                    if u["username"] != "admin":
+                        if u_c2.button("삭제", key=f"del_user_{u['id']}"):
+                            delete_user_in_db(db_url, u["id"])
+                            st.rerun()
+
+            st.divider()
+            st.subheader("👤 운영진 바로 생성 (즉시 승인)")
+            with st.form("add_user_form"):
+                new_user = st.text_input("새 아이디")
+                new_pw = st.text_input("새 비밀번호(6자 이상)", type="password")
+                new_pw2 = st.text_input("새 비밀번호 확인", type="password")
+                new_name = st.text_input("표시 이름")
+                new_role = st.selectbox("권한", ["staff", "admin"])
+                add_btn = st.form_submit_button("계정 즉시 생성", use_container_width=True)
+            if add_btn:
+                ok, msg = register_user_in_db(
+                    db_url,
+                    new_user,
+                    new_pw,
+                    new_pw2,
+                    new_name,
+                    new_role,
+                    is_approved=True,
+                )
+                (st.success if ok else st.error)(msg)
+                if ok:
+                    st.rerun()
+
             st.divider()
             st.subheader("🗑️ DB 전체 초기화")
             if st.button("저장된 메모 기록 전체 삭제", use_container_width=True):
