@@ -8,12 +8,36 @@ import os
 import re
 import secrets
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import streamlit as st
+
+try:
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+    HAS_OPENPYXL = True
+except ImportError:
+    HAS_OPENPYXL = False
+
+KST = timezone(timedelta(hours=9))
+
+
+def now_kst() -> datetime:
+    return datetime.now(KST)
+
+
+def to_kst_str(val: Any) -> str:
+    if isinstance(val, datetime):
+        if val.tzinfo is None:
+            dt = val.replace(tzinfo=timezone.utc).astimezone(KST)
+        else:
+            dt = val.astimezone(KST)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return str(val) if val is not None else ""
+
 
 RULE_KEYWORDS = (
     "점수기록 및 조치재심",
@@ -100,6 +124,8 @@ def get_conn(db_url: str):
     conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
     conn.autocommit = False
     try:
+        with conn.cursor() as cur:
+            cur.execute("SET TIME ZONE 'Asia/Seoul';")
         yield conn
     except Exception:
         conn.rollback()
@@ -233,7 +259,7 @@ def save_configured_rooms(db_url: str, rooms: List[str]) -> None:
 
 
 # ==========================================
-# 2. 메모장 파싱 및 날짜/주차/시간 계산
+# 2. 메모장 파싱 및 날짜/주차/시간 계산 (KST 기준)
 # ==========================================
 def parse_duration_to_hours(duration_str: str) -> float:
     s = duration_str.strip()
@@ -254,7 +280,7 @@ def normalize_short_date(date_str: str) -> Optional[datetime]:
     cleaned = date_str.strip().replace(" ", "")
     for fmt in ("%y.%m.%d", "%Y.%m.%d", "%y-%m-%d", "%Y-%m-%d"):
         try:
-            return datetime.strptime(cleaned, fmt)
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=KST)
         except ValueError:
             continue
     return None
@@ -276,9 +302,10 @@ def parse_date_and_time(date_str: str, time_str: str = "") -> Optional[datetime]
 def get_week_key_wed_deadline(dt: Optional[datetime]) -> str:
     if not dt:
         return "미분류"
-    days_since_wed = (dt.weekday() - 2) % 7
-    wed_date = dt - timedelta(days=days_since_wed)
-    if dt.weekday() == 2 and dt.hour >= 22:
+    kst_dt = dt.astimezone(KST) if dt.tzinfo else dt.replace(tzinfo=KST)
+    days_since_wed = (kst_dt.weekday() - 2) % 7
+    wed_date = kst_dt - timedelta(days=days_since_wed)
+    if kst_dt.weekday() == 2 and kst_dt.hour >= 22:
         wed_date += timedelta(days=7)
     week_start = wed_date - timedelta(days=6)
     return f"{week_start.strftime('%y.%m.%d')}~{wed_date.strftime('%y.%m.%d')}"
@@ -445,10 +472,6 @@ def find_duplicate_sanctions(
     sanctions: List[Dict[str, Any]],
     mode: str = "strict",
 ) -> List[Dict[str, Any]]:
-    """
-    strict: 이름 + 조치일 + 조치시간 + 방 동일
-    loose:  이름 + 조치일 + 방 동일 (시간 무관)
-    """
     groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
     for rec in sanctions:
         u = (rec.get("user") or "").strip().lower()
@@ -465,7 +488,7 @@ def find_duplicate_sanctions(
             group_idx += 1
             ordered = sorted(items, key=lambda x: int(x["id"]))
             for idx, item in enumerate(ordered):
-                copied = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in item.items()}
+                copied = {k: to_kst_str(v) if isinstance(v, datetime) else v for k, v in item.items()}
                 copied["중복그룹"] = f"그룹 #{group_idx} ({len(items)}건)"
                 copied["상태"] = "원본(유지 권장)" if idx == 0 else "중복(삭제 대상)"
                 copied["삭제"] = idx > 0
@@ -477,10 +500,6 @@ def find_duplicate_voicerooms(
     voicerooms: List[Dict[str, Any]],
     mode: str = "strict",
 ) -> List[Dict[str, Any]]:
-    """
-    strict: 이름 + 방 + 기간 + 종료시간 + 진행시간 동일
-    loose:  이름 + 방 + 기간 동일
-    """
     groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
     for rec in voicerooms:
         u = (rec.get("user") or "").strip().lower()
@@ -498,7 +517,7 @@ def find_duplicate_voicerooms(
             group_idx += 1
             ordered = sorted(items, key=lambda x: int(x["id"]))
             for idx, item in enumerate(ordered):
-                copied = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in item.items()}
+                copied = {k: to_kst_str(v) if isinstance(v, datetime) else v for k, v in item.items()}
                 copied["중복그룹"] = f"그룹 #{group_idx} ({len(items)}건)"
                 copied["상태"] = "원본(유지 권장)" if idx == 0 else "중복(삭제 대상)"
                 copied["삭제"] = idx > 0
@@ -584,6 +603,7 @@ def load_logs_from_db(db_url: str) -> Tuple[List[Dict[str, Any]], List[Dict[str,
             sanctions = []
             for r in cur.fetchall():
                 item = dict(r)
+                item["created_at"] = to_kst_str(item.get("created_at"))
                 if not item.get("week_key") or item["week_key"] == "미분류":
                     dt = parse_date_and_time(item.get("date", ""), item.get("time", ""))
                     if dt:
@@ -599,7 +619,11 @@ def load_logs_from_db(db_url: str) -> Tuple[List[Dict[str, Any]], List[Dict[str,
                 ORDER BY id DESC
                 """
             )
-            voicerooms = [dict(r) for r in cur.fetchall()]
+            voicerooms = []
+            for r in cur.fetchall():
+                item = dict(r)
+                item["created_at"] = to_kst_str(item.get("created_at"))
+                voicerooms.append(item)
     return sanctions, voicerooms
 
 
@@ -785,7 +809,12 @@ def list_users_in_db(db_url: str) -> List[Dict[str, Any]]:
                          id ASC
                 """
             )
-            return [dict(r) for r in cur.fetchall()]
+            users = []
+            for r in cur.fetchall():
+                item = dict(r)
+                item["created_at"] = to_kst_str(item.get("created_at"))
+                users.append(item)
+            return users
 
 
 def set_user_approval_in_db(db_url: str, user_id: int, approve: bool) -> None:
@@ -835,12 +864,15 @@ def authenticate_user_db(db_url: str, username: str, password: str) -> Tuple[Opt
             )
 
 
+# ==========================================
+# 5. CSV / Excel(XLSX) 내보내기 유틸리티
+# ==========================================
 def rows_to_csv_bytes(rows: List[dict]) -> bytes:
     if not rows:
         return b""
     clean_rows = []
     for r in rows:
-        clean_rows.append({k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items()})
+        clean_rows.append({k: to_kst_str(v) if isinstance(v, datetime) else v for k, v in r.items()})
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=list(clean_rows[0].keys()))
     writer.writeheader()
@@ -848,17 +880,69 @@ def rows_to_csv_bytes(rows: List[dict]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
-def build_selectable_rows(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def sheets_to_xlsx_bytes(sheets: Dict[str, List[dict]]) -> bytes:
+    if not HAS_OPENPYXL:
+        return b""
+    wb = openpyxl.Workbook()
+    default_ws = wb.active
+    wb.remove(default_ws)
+
+    header_fill = PatternFill(start_color="2B3A4A", end_color="2B3A4A", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F4F6F9", end_color="F4F6F9", fill_type="solid")
+
+    for sheet_name, rows in sheets.items():
+        safe_title = re.sub(r"[\\/*?:\[\]]", "_", sheet_name)[:31] or "Sheet"
+        ws = wb.create_sheet(title=safe_title)
+        if not rows:
+            ws.append(["데이터가 없습니다."])
+            continue
+
+        clean_rows = [{k: to_kst_str(v) if isinstance(v, datetime) else v for k, v in r.items()} for r in rows]
+        headers = list(clean_rows[0].keys())
+        ws.append(headers)
+
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        for row_idx, r in enumerate(clean_rows, start=2):
+            ws.append([r.get(h, "") for h in headers])
+            if row_idx % 2 == 1:
+                for col_idx in range(1, len(headers) + 1):
+                    ws.cell(row=row_idx, column=col_idx).fill = zebra_fill
+
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+
+        for col_idx, h in enumerate(headers, start=1):
+            max_len = len(str(h))
+            for r in clean_rows[:200]:
+                val_len = len(str(r.get(h, "")))
+                if val_len > max_len:
+                    max_len = val_len
+            col_letter = openpyxl.utils.get_column_letter(col_idx)
+            ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 45)
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def build_selectable_rows(records: List[Dict[str, Any]], include_delete: bool = True) -> List[Dict[str, Any]]:
     rows = []
     for rec in records:
-        copied = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in rec.items()}
-        copied["삭제"] = False
+        copied = {k: to_kst_str(v) if isinstance(v, datetime) else v for k, v in rec.items()}
+        if include_delete:
+            copied["삭제"] = False
         rows.append(copied)
     return rows
 
 
 # ==========================================
-# 5. 통과 여부 및 가산/감점 계산 로직
+# 6. 통과 여부 및 가산/감점 계산 로직
 # ==========================================
 def evaluate_pass_status(
     sanctions: List[Dict[str, Any]],
@@ -943,7 +1027,7 @@ def evaluate_pass_status(
 
 
 # ==========================================
-# 6. 로그인 & 회원가입 화면
+# 7. 로그인 & 회원가입 화면
 # ==========================================
 def render_auth_screen(db_url: str) -> bool:
     if st.session_state.get("authenticated"):
@@ -1012,7 +1096,7 @@ def render_auth_screen(db_url: str) -> bool:
 
 
 # ==========================================
-# 7. 관리자창 전용 렌더링 (방 설정 / 중복 여부 / 회원가입 승인 / 관리자 설정)
+# 8. 관리자창 전용 렌더링 (방 설정 / 중복 여부 / 회원가입 승인 / 관리자 설정 / 통합 추출)
 # ==========================================
 def render_admin_panel(
     db_url: str,
@@ -1022,21 +1106,22 @@ def render_admin_panel(
 ) -> None:
     st.subheader("🛠️ 관리자 전용 센터 (MP / MS)")
 
-    admin_sub1, admin_sub2, admin_sub3, admin_sub4 = st.tabs(
+    admin_sub1, admin_sub2, admin_sub3, admin_sub4, admin_sub5 = st.tabs(
         [
             "🏠 방 설정",
             "🔍 중복 여부 검사",
             "✅ 회원가입 승인",
             "👑 관리자 설정",
+            "📊 스프레드시트 추출",
         ]
     )
 
     # ------------------------------------------
-    # 7-1. 방 설정
+    # 8-1. 방 설정
     # ------------------------------------------
     with admin_sub1:
         st.markdown("#### 🏠 방 목록 설정")
-        st.caption("여기서 추가·삭제·순서 변경한 방 목록이 경고/보룸 입력 체크박스에 즉시 반영됩니다.")
+        st.caption("여기서 추가·삭제·수정한 방 목록이 경고/보룸 입력 체크박스에 즉시 반영됩니다.")
 
         c_add1, c_add2 = st.columns([3, 1])
         new_room_name = c_add1.text_input("새 방 이름 입력", placeholder="예: 5번방, 이벤트방, 대기방", key="admin_new_room_input")
@@ -1086,7 +1171,7 @@ def render_admin_panel(
             st.rerun()
 
     # ------------------------------------------
-    # 7-2. 중복 여부 검사
+    # 8-2. 중복 여부 검사
     # ------------------------------------------
     with admin_sub2:
         st.markdown("#### 🔍 중복 기록 탐지 및 일괄 정리")
@@ -1165,7 +1250,7 @@ def render_admin_panel(
                     st.rerun()
 
     # ------------------------------------------
-    # 7-3. 회원가입 승인
+    # 8-3. 회원가입 승인
     # ------------------------------------------
     with admin_sub3:
         st.markdown("#### ✅ 신규 회원가입 승인 대기 목록")
@@ -1177,11 +1262,11 @@ def render_admin_panel(
         else:
             st.warning(f"승인 대기 인원: **{len(pending_users)}명**")
             for pu in pending_users:
-                created_str = pu["created_at"].strftime("%Y-%m-%d %H:%M") if hasattr(pu.get("created_at"), "strftime") else str(pu.get("created_at", ""))
+                created_str = to_kst_str(pu.get("created_at"))
                 with st.container(border=True):
                     p1, p2, p3, p4 = st.columns([3, 2, 1, 1])
                     p1.markdown(f"**{pu['display_name']}** (`{pu['username']}`)")
-                    p2.caption(f"신청일시: {created_str}")
+                    p2.caption(f"신청일시(KST): {created_str}")
                     if p3.button("승인", type="primary", use_container_width=True, key=f"tab_approve_{pu['id']}"):
                         set_user_approval_in_db(db_url, pu["id"], True)
                         st.success(f"'{pu['display_name']}' 계정을 승인했습니다.")
@@ -1217,7 +1302,7 @@ def render_admin_panel(
                 st.rerun()
 
     # ------------------------------------------
-    # 7-4. 관리자 설정 (MP / MS 임명 및 권한/계정 관리)
+    # 8-4. 관리자 설정
     # ------------------------------------------
     with admin_sub4:
         st.markdown("#### 👑 MP / MS 임명 및 관리자 권한 설정")
@@ -1275,9 +1360,74 @@ def render_admin_panel(
                         st.warning(f"'{u['display_name']}' 계정을 삭제했습니다.")
                         st.rerun()
 
+    # ------------------------------------------
+    # 8-5. 스프레드시트 통합 추출 (Excel XLSX / CSV)
+    # ------------------------------------------
+    with admin_sub5:
+        st.markdown("#### 📊 전체 데이터 스프레드시트 추출 (Excel / CSV)")
+        st.caption("모든 시트(통과 여부 집계 · 경고/강퇴 전체 · 보룸 전체 · 운영진 목록)를 하나의 엑셀(.xlsx) 통합 문서 또는 개별 CSV로 추출할 수 있습니다.")
+
+        all_pass_rows = evaluate_pass_status(db_sanctions, db_voicerooms)
+        ts_label = now_kst().strftime("%Y%m%d_%H%M")
+
+        if HAS_OPENPYXL:
+            full_xlsx = sheets_to_xlsx_bytes(
+                {
+                    "통과여부_전체누적": all_pass_rows,
+                    "경고_강퇴_전체": db_sanctions,
+                    "보룸_전체": db_voicerooms,
+                    "운영진_회원목록": [
+                        {
+                            "id": u["id"],
+                            "아이디": u["username"],
+                            "닉네임": u["display_name"],
+                            "직책": format_role_badge(u["role"]),
+                            "승인여부": "승인됨" if u.get("is_approved", True) else "대기중",
+                            "가입일시(KST)": u.get("created_at", ""),
+                        }
+                        for u in list_users_in_db(db_url)
+                    ],
+                }
+            )
+            st.download_button(
+                "📥 전체 통합 엑셀(.xlsx) 다운로드 (4개 시트 포함)",
+                data=full_xlsx,
+                file_name=f"운영진_메모장_전체통합_{ts_label}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+                key="admin_export_full_xlsx",
+            )
+        else:
+            st.info("엑셀(.xlsx) 내보내기를 사용하려면 `requirements.txt`에 `openpyxl`을 추가해 주세요.")
+
+        st.markdown("**항목별 CSV 개별 다운로드 (구글 스프레드시트/엑셀 호환)**")
+        ex1, ex2, ex3 = st.columns(3)
+        ex1.download_button(
+            "경고/강퇴 전체 CSV",
+            data=rows_to_csv_bytes(db_sanctions),
+            file_name=f"경고강퇴_전체_{ts_label}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+        ex2.download_button(
+            "보룸 전체 CSV",
+            data=rows_to_csv_bytes(db_voicerooms),
+            file_name=f"보룸_전체_{ts_label}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+        ex3.download_button(
+            "통과 여부 집계 CSV",
+            data=rows_to_csv_bytes(all_pass_rows),
+            file_name=f"통과여부_집계_{ts_label}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
 
 # ==========================================
-# 8. 메인 앱
+# 9. 메인 앱
 # ==========================================
 def main():
     st.set_page_config(page_title="운영진 메모장 관리 시스템", layout="wide")
@@ -1294,9 +1444,11 @@ def main():
     is_closed_flag = get_setting(db_url, "is_submission_closed", "false") == "true"
     configured_rooms = get_configured_rooms(db_url)
     room_options_with_custom = configured_rooms + ["직접입력"]
+    current_kst = now_kst()
 
     with st.sidebar:
         st.success(f"접속 중: **{st.session_state['user_name']}** ({format_role_badge(current_role)})")
+        st.caption(f"🇰🇷 한국 표준시(KST): **{current_kst.strftime('%Y-%m-%d %H:%M')}**")
         if st.button("로그아웃", use_container_width=True):
             for key in ("authenticated", "username", "user_name", "role"):
                 st.session_state.pop(key, None)
@@ -1307,7 +1459,7 @@ def main():
         if active_round_label:
             st.info(f"적용 회차: **{active_round_label}**")
         else:
-            st.caption("적용 회차: 자동(수요일 22시 기준)")
+            st.caption("적용 회차: 자동(매주 수요일 22:00 KST)")
 
         if is_closed_flag:
             st.error("🔒 현재 기록 마감 상태입니다.")
@@ -1342,8 +1494,8 @@ def main():
                     set_setting(db_url, "is_submission_closed", "false")
                     st.rerun()
 
-            if st.button("다음 주차로 새 회차 시작 (자동 전환)", use_container_width=True):
-                next_label = f"수동마감_{datetime.now().strftime('%y.%m.%d_%H:%M')}"
+            if st.button("다음 주차로 새 회차 시작 (KST 기준)", use_container_width=True):
+                next_label = f"수동마감_{now_kst().strftime('%y.%m.%d_%H:%M')}"
                 set_setting(db_url, "active_round_label", next_label)
                 set_setting(db_url, "is_submission_closed", "false")
                 st.success(f"새 회차({next_label})가 시작되었습니다.")
@@ -1394,12 +1546,12 @@ def main():
             )
 
             if s_mode == "항목별 체크박스 입력(단건)":
-                st.caption("방과 사유는 체크박스로 선택하고, 필요한 경우만 직접입력란을 사용하세요.")
+                st.caption("방과 사유는 체크박스로 선택하고, 필요한 경우만 직접입력란을 사용하세요. (기본 시간: 한국 표준시 KST)")
                 with st.form("manual_sanction_form", clear_on_submit=True):
                     ms1, ms2, ms3 = st.columns(3)
                     m_s_user = ms1.text_input("이름 입력", placeholder="예: 홍길동")
-                    m_s_date = ms2.text_input("조치일 입력", value=datetime.now().strftime("%y.%m.%d"))
-                    m_s_time = ms3.text_input("조치시간 입력", value=datetime.now().strftime("%H:%M"))
+                    m_s_date = ms2.text_input("조치일 입력 (KST)", value=now_kst().strftime("%y.%m.%d"))
+                    m_s_time = ms3.text_input("조치시간 입력 (KST)", value=now_kst().strftime("%H:%M"))
 
                     st.markdown("**방 선택 (체크박스)**")
                     room_cols = st.columns(min(len(room_options_with_custom), 7))
@@ -1482,7 +1634,7 @@ def main():
                         st.rerun()
 
     # ==========================================
-    # 탭 2: 경고 전체 기록
+    # 탭 2: 경고 전체 기록 (관리진 전용 삭제 권한)
     # ==========================================
     with tab_s_all:
         st.subheader(f"📁 경고/강퇴 전체 기록 ({len(db_sanctions)}건)")
@@ -1516,43 +1668,74 @@ def main():
             )
         ]
 
-        st.caption(f"검색 결과: {len(filtered_s)}건 · 왼쪽 '삭제' 체크박스를 선택해 일괄 삭제할 수 있습니다.")
         if filtered_s:
-            s_editor_rows = build_selectable_rows(filtered_s)
-            s_disabled_cols = [k for k in s_editor_rows[0].keys() if k != "삭제"]
-            edited_s_rows = st.data_editor(
-                s_editor_rows,
-                use_container_width=True,
-                hide_index=True,
-                disabled=s_disabled_cols,
-                column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
-                key="sanction_all_editor",
-            )
-            selected_s_ids = [int(r["id"]) for r in edited_s_rows if r.get("삭제")]
+            ts_s = now_kst().strftime("%Y%m%d_%H%M")
+            if has_admin_perm:
+                st.caption(f"검색 결과: {len(filtered_s)}건 · 관리진(MP/MS) 권한으로 '삭제' 체크박스를 선택해 일괄 삭제할 수 있습니다.")
+                s_editor_rows = build_selectable_rows(filtered_s, include_delete=True)
+                s_disabled_cols = [k for k in s_editor_rows[0].keys() if k != "삭제"]
+                edited_s_rows = st.data_editor(
+                    s_editor_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=s_disabled_cols,
+                    column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
+                    key="sanction_all_editor",
+                )
+                selected_s_ids = [int(r["id"]) for r in edited_s_rows if r.get("삭제")]
 
-            sb1, sb2 = st.columns([1, 3])
-            if sb1.button(
-                f"선택한 {len(selected_s_ids)}건 일괄 삭제",
-                type="primary",
-                disabled=len(selected_s_ids) == 0,
-                use_container_width=True,
-                key="bulk_del_s_all",
-            ):
-                deleted = delete_sanctions_bulk_in_db(db_url, selected_s_ids)
-                st.success(f"경고/강퇴 {deleted}건을 일괄 삭제했습니다.")
-                st.rerun()
+                sb1, sb2, sb3 = st.columns([1.2, 1.4, 1.4])
+                if sb1.button(
+                    f"선택한 {len(selected_s_ids)}건 일괄 삭제",
+                    type="primary",
+                    disabled=len(selected_s_ids) == 0,
+                    use_container_width=True,
+                    key="bulk_del_s_all",
+                ):
+                    deleted = delete_sanctions_bulk_in_db(db_url, selected_s_ids)
+                    st.success(f"경고/강퇴 {deleted}건을 일괄 삭제했습니다.")
+                    st.rerun()
 
-            sb2.download_button(
-                "경고/강퇴 CSV 다운로드",
-                data=rows_to_csv_bytes(filtered_s),
-                file_name="sanctions_all.csv",
-                mime="text/csv",
-            )
+                sb2.download_button(
+                    "📥 CSV 스프레드시트 다운로드",
+                    data=rows_to_csv_bytes(filtered_s),
+                    file_name=f"경고강퇴_목록_{ts_s}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+                if HAS_OPENPYXL:
+                    sb3.download_button(
+                        "📥 Excel(.xlsx) 다운로드",
+                        data=sheets_to_xlsx_bytes({"경고_강퇴_기록": filtered_s}),
+                        file_name=f"경고강퇴_목록_{ts_s}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+            else:
+                st.caption(f"검색 결과: {len(filtered_s)}건 · 기록 삭제는 관리진(MP/MS)만 가능합니다.")
+                st.dataframe(build_selectable_rows(filtered_s, include_delete=False), use_container_width=True, hide_index=True)
 
-            st.markdown("#### ✏️ 경고/강퇴 단건 수정 또는 삭제")
+                sb_u1, sb_u2 = st.columns(2)
+                sb_u1.download_button(
+                    "📥 CSV 스프레드시트 다운로드",
+                    data=rows_to_csv_bytes(filtered_s),
+                    file_name=f"경고강퇴_목록_{ts_s}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+                if HAS_OPENPYXL:
+                    sb_u2.download_button(
+                        "📥 Excel(.xlsx) 다운로드",
+                        data=sheets_to_xlsx_bytes({"경고_강퇴_기록": filtered_s}),
+                        file_name=f"경고강퇴_목록_{ts_s}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+
+            st.markdown("#### ✏️ 경고/강퇴 단건 수정" + (" 또는 삭제 (관리진 전용)" if has_admin_perm else ""))
             s_by_id = {s["id"]: s for s in filtered_s}
             target_s_id = st.selectbox(
-                "수정/삭제할 기록 선택",
+                "수정할 기록 선택",
                 options=list(s_by_id.keys()),
                 format_func=lambda rid: (
                     f"#{rid} | [{s_by_id[rid].get('week_key', '미분류')}] {s_by_id[rid]['user']} | "
@@ -1574,15 +1757,19 @@ def main():
                 u_time = e6.text_input("조치시간", value=cur_s.get("time", ""))
                 u_reason = e7.text_input("사유", value=cur_s.get("reason", ""))
 
-                bc1, bc2 = st.columns(2)
-                save_s = bc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
-                del_s = bc2.form_submit_button("기록 삭제", use_container_width=True)
+                if has_admin_perm:
+                    bc1, bc2 = st.columns(2)
+                    save_s = bc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
+                    del_s = bc2.form_submit_button("기록 삭제 (관리진)", use_container_width=True)
+                else:
+                    save_s = st.form_submit_button("수정 저장", type="primary", use_container_width=True)
+                    del_s = False
 
             if save_s:
                 update_sanction_in_db(db_url, target_s_id, u_week, u_cat, u_user, u_date, u_time, u_room, u_reason)
                 st.success(f"경고/강퇴 #{target_s_id} 수정 완료")
                 st.rerun()
-            if del_s:
+            if del_s and has_admin_perm:
                 delete_sanction_in_db(db_url, target_s_id)
                 st.success(f"경고/강퇴 #{target_s_id} 삭제 완료")
                 st.rerun()
@@ -1606,12 +1793,12 @@ def main():
             )
 
             if v_mode == "항목별 체크박스 입력(단건)":
-                st.caption("방을 체크박스로 선택하고 이름, 기간, 종료시간, 진행시간을 입력하세요.")
+                st.caption("방을 체크박스로 선택하고 이름, 기간, 종료시간, 진행시간을 입력하세요. (기본 시간: 한국 표준시 KST)")
                 with st.form("manual_voiceroom_form", clear_on_submit=True):
                     mv1, mv2, mv3 = st.columns(3)
                     m_v_user = mv1.text_input("이름 입력", placeholder="예: 홍길동")
                     m_v_period = mv2.text_input("기간(시작일~종료일) 입력", placeholder="예: 26.12.03~26.12.09")
-                    m_v_end = mv3.text_input("종료시간 입력", value=datetime.now().strftime("%H:%M"))
+                    m_v_end = mv3.text_input("종료시간 입력 (KST)", value=now_kst().strftime("%H:%M"))
 
                     st.markdown("**방 선택 (체크박스)**")
                     v_room_cols = st.columns(min(len(room_options_with_custom), 7))
@@ -1689,7 +1876,7 @@ def main():
                         st.rerun()
 
     # ==========================================
-    # 탭 4: 보룸 전체 기록
+    # 탭 4: 보룸 전체 기록 (관리진 전용 삭제 권한)
     # ==========================================
     with tab_v_all:
         st.subheader(f"📁 보룸 전체 기록 ({len(db_voicerooms)}건)")
@@ -1724,46 +1911,77 @@ def main():
         ]
 
         total_v_hours = round(sum(float(v.get("duration_hours", 0.0)) for v in filtered_v), 2)
-        st.caption(
-            f"검색 결과: {len(filtered_v)}건 (누적 {total_v_hours}시간) · 왼쪽 '삭제' 체크박스를 선택해 일괄 삭제할 수 있습니다."
-        )
 
         if filtered_v:
-            v_editor_rows = build_selectable_rows(filtered_v)
-            v_disabled_cols = [k for k in v_editor_rows[0].keys() if k != "삭제"]
-            edited_v_rows = st.data_editor(
-                v_editor_rows,
-                use_container_width=True,
-                hide_index=True,
-                disabled=v_disabled_cols,
-                column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
-                key="voiceroom_all_editor",
-            )
-            selected_v_ids = [int(r["id"]) for r in edited_v_rows if r.get("삭제")]
+            ts_v = now_kst().strftime("%Y%m%d_%H%M")
+            if has_admin_perm:
+                st.caption(
+                    f"검색 결과: {len(filtered_v)}건 (누적 {total_v_hours}시간) · 관리진(MP/MS) 권한으로 '삭제' 체크박스를 선택해 일괄 삭제할 수 있습니다."
+                )
+                v_editor_rows = build_selectable_rows(filtered_v, include_delete=True)
+                v_disabled_cols = [k for k in v_editor_rows[0].keys() if k != "삭제"]
+                edited_v_rows = st.data_editor(
+                    v_editor_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=v_disabled_cols,
+                    column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
+                    key="voiceroom_all_editor",
+                )
+                selected_v_ids = [int(r["id"]) for r in edited_v_rows if r.get("삭제")]
 
-            vb1, vb2 = st.columns([1, 3])
-            if vb1.button(
-                f"선택한 {len(selected_v_ids)}건 일괄 삭제",
-                type="primary",
-                disabled=len(selected_v_ids) == 0,
-                use_container_width=True,
-                key="bulk_del_v_all",
-            ):
-                deleted = delete_voicerooms_bulk_in_db(db_url, selected_v_ids)
-                st.success(f"보룸 {deleted}건을 일괄 삭제했습니다.")
-                st.rerun()
+                vb1, vb2, vb3 = st.columns([1.2, 1.4, 1.4])
+                if vb1.button(
+                    f"선택한 {len(selected_v_ids)}건 일괄 삭제",
+                    type="primary",
+                    disabled=len(selected_v_ids) == 0,
+                    use_container_width=True,
+                    key="bulk_del_v_all",
+                ):
+                    deleted = delete_voicerooms_bulk_in_db(db_url, selected_v_ids)
+                    st.success(f"보룸 {deleted}건을 일괄 삭제했습니다.")
+                    st.rerun()
 
-            vb2.download_button(
-                "보룸 CSV 다운로드",
-                data=rows_to_csv_bytes(filtered_v),
-                file_name="voicerooms_all.csv",
-                mime="text/csv",
-            )
+                vb2.download_button(
+                    "📥 CSV 스프레드시트 다운로드",
+                    data=rows_to_csv_bytes(filtered_v),
+                    file_name=f"보룸_목록_{ts_v}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+                if HAS_OPENPYXL:
+                    vb3.download_button(
+                        "📥 Excel(.xlsx) 다운로드",
+                        data=sheets_to_xlsx_bytes({"보룸_기록": filtered_v}),
+                        file_name=f"보룸_목록_{ts_v}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+            else:
+                st.caption(f"검색 결과: {len(filtered_v)}건 (누적 {total_v_hours}시간) · 기록 삭제는 관리진(MP/MS)만 가능합니다.")
+                st.dataframe(build_selectable_rows(filtered_v, include_delete=False), use_container_width=True, hide_index=True)
 
-            st.markdown("#### ✏️ 보룸 단건 수정 또는 삭제")
+                vb_u1, vb_u2 = st.columns(2)
+                vb_u1.download_button(
+                    "📥 CSV 스프레드시트 다운로드",
+                    data=rows_to_csv_bytes(filtered_v),
+                    file_name=f"보룸_목록_{ts_v}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+                if HAS_OPENPYXL:
+                    vb_u2.download_button(
+                        "📥 Excel(.xlsx) 다운로드",
+                        data=sheets_to_xlsx_bytes({"보룸_기록": filtered_v}),
+                        file_name=f"보룸_목록_{ts_v}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+
+            st.markdown("#### ✏️ 보룸 단건 수정" + (" 또는 삭제 (관리진 전용)" if has_admin_perm else ""))
             v_by_id = {v["id"]: v for v in filtered_v}
             target_v_id = st.selectbox(
-                "수정/삭제할 기록 선택",
+                "수정할 기록 선택",
                 options=list(v_by_id.keys()),
                 format_func=lambda rid: (
                     f"#{rid} | [{v_by_id[rid].get('week_key', '미분류')}] {v_by_id[rid]['user']} | "
@@ -1784,15 +2002,19 @@ def main():
                 v_end = v5.text_input("종료시간", value=cur_v.get("end_time", ""))
                 v_dur = v6.text_input("진행시간(HH:MM:SS)", value=cur_v.get("duration_str", ""))
 
-                vbc1, vbc2 = st.columns(2)
-                save_v = vbc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
-                del_v = vbc2.form_submit_button("기록 삭제", use_container_width=True)
+                if has_admin_perm:
+                    vbc1, vbc2 = st.columns(2)
+                    save_v = vbc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
+                    del_v = vbc2.form_submit_button("기록 삭제 (관리진)", use_container_width=True)
+                else:
+                    save_v = st.form_submit_button("수정 저장", type="primary", use_container_width=True)
+                    del_v = False
 
             if save_v:
                 update_voiceroom_in_db(db_url, target_v_id, v_week, v_user, v_room, v_period, v_end, v_dur)
                 st.success(f"보룸 #{target_v_id} 수정 완료")
                 st.rerun()
-            if del_v:
+            if del_v and has_admin_perm:
                 delete_voiceroom_in_db(db_url, target_v_id)
                 st.success(f"보룸 #{target_v_id} 삭제 완료")
                 st.rerun()
@@ -1800,7 +2022,7 @@ def main():
             st.info("표시할 보룸 기록이 없습니다.")
 
     # ==========================================
-    # 탭 5: 통과 여부
+    # 탭 5: 통과 여부 (CSV + Excel 내보내기)
     # ==========================================
     with tab_pass:
         st.subheader("✅ 주차별 세이프 기준 통과 여부 및 가산/감점 집계")
@@ -1813,7 +2035,7 @@ def main():
 
         p_col1, p_col2, p_col3 = st.columns([2, 1, 1])
         selected_pass_week = p_col1.selectbox(
-            "집계 주차 선택 (매주 수요일 22시 마감 기준)",
+            "집계 주차 선택 (매주 수요일 22:00 KST 마감 기준)",
             ["전체 누적"] + all_weeks_combined,
             key="pass_week_select",
         )
@@ -1874,12 +2096,28 @@ def main():
 
             st.dataframe(display_pass_rows, use_container_width=True, hide_index=True)
 
-            st.download_button(
-                "통과 여부 집계 CSV 다운로드",
+            dl1, dl2 = st.columns(2)
+            dl1.download_button(
+                "📥 통과 여부 CSV 스프레드시트 다운로드",
                 data=rows_to_csv_bytes(display_pass_rows),
-                file_name=f"pass_status_{selected_pass_week}.csv",
+                file_name=f"통과여부_{selected_pass_week}.csv",
                 mime="text/csv",
+                use_container_width=True,
             )
+            if HAS_OPENPYXL:
+                dl2.download_button(
+                    "📥 통과 여부 + 상세내역 Excel(.xlsx) 다운로드",
+                    data=sheets_to_xlsx_bytes(
+                        {
+                            "통과여부_집계": display_pass_rows,
+                            "해당주차_경고강퇴": target_sanctions,
+                            "해당주차_보룸": target_voicerooms,
+                        }
+                    ),
+                    file_name=f"통과여부_상세포함_{selected_pass_week}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
         else:
             st.info("선택한 주차에 집계할 기록이 없습니다.")
 
