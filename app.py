@@ -2,6 +2,7 @@ import csv
 import hashlib
 import hmac
 import io
+import json
 import math
 import os
 import re
@@ -59,7 +60,7 @@ SAMPLE_VOICEROOM_TEXT = """*** 보룸 메모장 ***
 ✴️ 가산점 기준 ❕️주당 50시간 이상❕️
 😁 성공시 10시간당 가점 5점"""
 
-ROOM_OPTIONS = ["1번방", "2번방", "3번방", "4번방", "보룸", "전체방", "직접입력"]
+DEFAULT_ROOMS = ["1번방", "2번방", "3번방", "4번방", "보룸", "전체방"]
 SANCTION_REASON_OPTIONS = ["내풀", "도배", "시비", "욕설", "규칙위반", "강퇴", "직접입력"]
 ROLE_LABELS = {
     "MP": "MP (총괄)",
@@ -206,6 +207,29 @@ def set_setting(db_url: str, key: str, value: str) -> None:
                 (key, value),
             )
         conn.commit()
+
+
+def get_configured_rooms(db_url: str) -> List[str]:
+    raw = get_setting(db_url, "room_list_json", "")
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list) and loaded:
+                return [str(r).strip() for r in loaded if str(r).strip()]
+        except Exception:
+            pass
+    return list(DEFAULT_ROOMS)
+
+
+def save_configured_rooms(db_url: str, rooms: List[str]) -> None:
+    cleaned: List[str] = []
+    for r in rooms:
+        item = r.strip()
+        if item and item != "직접입력" and item not in cleaned:
+            cleaned.append(item)
+    if not cleaned:
+        cleaned = list(DEFAULT_ROOMS)
+    set_setting(db_url, "room_list_json", json.dumps(cleaned, ensure_ascii=False))
 
 
 # ==========================================
@@ -415,7 +439,75 @@ def parse_memo_text(
 
 
 # ==========================================
-# 3. DB CRUD (회원가입/승인/임명, 수동마감, 기록 CRUD)
+# 3. 중복 검사 유틸리티
+# ==========================================
+def find_duplicate_sanctions(
+    sanctions: List[Dict[str, Any]],
+    mode: str = "strict",
+) -> List[Dict[str, Any]]:
+    """
+    strict: 이름 + 조치일 + 조치시간 + 방 동일
+    loose:  이름 + 조치일 + 방 동일 (시간 무관)
+    """
+    groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+    for rec in sanctions:
+        u = (rec.get("user") or "").strip().lower()
+        d = (rec.get("date") or "").strip()
+        t = (rec.get("time") or "").strip()
+        r = (rec.get("room") or "").strip()
+        key = (u, d, t, r) if mode == "strict" else (u, d, r)
+        groups.setdefault(key, []).append(rec)
+
+    dup_rows: List[Dict[str, Any]] = []
+    group_idx = 0
+    for key, items in groups.items():
+        if len(items) > 1:
+            group_idx += 1
+            ordered = sorted(items, key=lambda x: int(x["id"]))
+            for idx, item in enumerate(ordered):
+                copied = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in item.items()}
+                copied["중복그룹"] = f"그룹 #{group_idx} ({len(items)}건)"
+                copied["상태"] = "원본(유지 권장)" if idx == 0 else "중복(삭제 대상)"
+                copied["삭제"] = idx > 0
+                dup_rows.append(copied)
+    return dup_rows
+
+
+def find_duplicate_voicerooms(
+    voicerooms: List[Dict[str, Any]],
+    mode: str = "strict",
+) -> List[Dict[str, Any]]:
+    """
+    strict: 이름 + 방 + 기간 + 종료시간 + 진행시간 동일
+    loose:  이름 + 방 + 기간 동일
+    """
+    groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+    for rec in voicerooms:
+        u = (rec.get("user") or "").strip().lower()
+        r = (rec.get("room") or "").strip()
+        p = (rec.get("period") or "").strip()
+        et = (rec.get("end_time") or "").strip()
+        dur = (rec.get("duration_str") or "").strip()
+        key = (u, r, p, et, dur) if mode == "strict" else (u, r, p)
+        groups.setdefault(key, []).append(rec)
+
+    dup_rows: List[Dict[str, Any]] = []
+    group_idx = 0
+    for key, items in groups.items():
+        if len(items) > 1:
+            group_idx += 1
+            ordered = sorted(items, key=lambda x: int(x["id"]))
+            for idx, item in enumerate(ordered):
+                copied = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in item.items()}
+                copied["중복그룹"] = f"그룹 #{group_idx} ({len(items)}건)"
+                copied["상태"] = "원본(유지 권장)" if idx == 0 else "중복(삭제 대상)"
+                copied["삭제"] = idx > 0
+                dup_rows.append(copied)
+    return dup_rows
+
+
+# ==========================================
+# 4. DB CRUD (회원가입/승인/임명, 수동마감, 기록 CRUD)
 # ==========================================
 def save_sanctions_to_db(db_url: str, sanctions: List[Dict[str, str]], created_by: str, override_week: str = "") -> int:
     inserted = 0
@@ -766,7 +858,7 @@ def build_selectable_rows(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 # ==========================================
-# 4. 통과 여부 및 가산/감점 계산 로직
+# 5. 통과 여부 및 가산/감점 계산 로직
 # ==========================================
 def evaluate_pass_status(
     sanctions: List[Dict[str, Any]],
@@ -851,7 +943,7 @@ def evaluate_pass_status(
 
 
 # ==========================================
-# 5. 로그인 & 회원가입 화면
+# 6. 로그인 & 회원가입 화면
 # ==========================================
 def render_auth_screen(db_url: str) -> bool:
     if st.session_state.get("authenticated"):
@@ -920,7 +1012,272 @@ def render_auth_screen(db_url: str) -> bool:
 
 
 # ==========================================
-# 6. 메인 앱 (5개 전용 탭 + 사이드바 MP/MS 관리 및 수동 마감)
+# 7. 관리자창 전용 렌더링 (방 설정 / 중복 여부 / 회원가입 승인 / 관리자 설정)
+# ==========================================
+def render_admin_panel(
+    db_url: str,
+    db_sanctions: List[Dict[str, Any]],
+    db_voicerooms: List[Dict[str, Any]],
+    configured_rooms: List[str],
+) -> None:
+    st.subheader("🛠️ 관리자 전용 센터 (MP / MS)")
+
+    admin_sub1, admin_sub2, admin_sub3, admin_sub4 = st.tabs(
+        [
+            "🏠 방 설정",
+            "🔍 중복 여부 검사",
+            "✅ 회원가입 승인",
+            "👑 관리자 설정",
+        ]
+    )
+
+    # ------------------------------------------
+    # 7-1. 방 설정
+    # ------------------------------------------
+    with admin_sub1:
+        st.markdown("#### 🏠 방 목록 설정")
+        st.caption("여기서 추가·삭제·순서 변경한 방 목록이 경고/보룸 입력 체크박스에 즉시 반영됩니다.")
+
+        c_add1, c_add2 = st.columns([3, 1])
+        new_room_name = c_add1.text_input("새 방 이름 입력", placeholder="예: 5번방, 이벤트방, 대기방", key="admin_new_room_input")
+        if c_add2.button("방 추가", type="primary", use_container_width=True, key="admin_add_room_btn"):
+            clean_new = new_room_name.strip()
+            if not clean_new:
+                st.warning("추가할 방 이름을 입력하세요.")
+            elif clean_new in configured_rooms:
+                st.warning(f"'{clean_new}'은(는) 이미 등록되어 있습니다.")
+            else:
+                updated_rooms = configured_rooms + [clean_new]
+                save_configured_rooms(db_url, updated_rooms)
+                st.success(f"'{clean_new}' 방을 추가했습니다.")
+                st.rerun()
+
+        st.markdown("**현재 등록된 방 목록 (삭제 체크 또는 이름 직접 수정 후 저장)**")
+        room_editor_data = [{"순서": i + 1, "방 이름": r, "삭제": False} for i, r in enumerate(configured_rooms)]
+        edited_rooms_df = st.data_editor(
+            room_editor_data,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["순서"],
+            column_config={
+                "방 이름": st.column_config.TextColumn("방 이름", required=True),
+                "삭제": st.column_config.CheckboxColumn("삭제", default=False),
+            },
+            key="admin_rooms_editor",
+        )
+
+        rb1, rb2 = st.columns(2)
+        if rb1.button("방 설정 저장 (수정/삭제 반영)", type="primary", use_container_width=True, key="admin_save_rooms_btn"):
+            kept_rooms = [
+                str(row["방 이름"]).strip()
+                for row in edited_rooms_df
+                if not row.get("삭제") and str(row.get("방 이름", "")).strip()
+            ]
+            if not kept_rooms:
+                st.error("최소 1개 이상의 방이 필요합니다.")
+            else:
+                save_configured_rooms(db_url, kept_rooms)
+                st.success("방 설정이 저장되었습니다.")
+                st.rerun()
+
+        if rb2.button("기본 방 목록으로 초기화", use_container_width=True, key="admin_reset_rooms_btn"):
+            save_configured_rooms(db_url, DEFAULT_ROOMS)
+            st.success("기본 방 목록(1번방~4번방, 보룸, 전체방)으로 초기화했습니다.")
+            st.rerun()
+
+    # ------------------------------------------
+    # 7-2. 중복 여부 검사
+    # ------------------------------------------
+    with admin_sub2:
+        st.markdown("#### 🔍 중복 기록 탐지 및 일괄 정리")
+        dup_target = st.radio(
+            "검사 대상 선택",
+            ["경고/강퇴 중복 검사", "보룸 중복 검사"],
+            horizontal=True,
+            key="admin_dup_target",
+        )
+        dup_strictness = st.radio(
+            "중복 판정 기준",
+            [
+                "정밀 일치 (이름 + 날짜/기간 + 시간 + 방 모두 동일)",
+                "유사 일치 (이름 + 날짜/기간 + 방 동일)",
+            ],
+            horizontal=True,
+            key="admin_dup_mode",
+        )
+        mode_key = "strict" if dup_strictness.startswith("정밀") else "loose"
+
+        if dup_target == "경고/강퇴 중복 검사":
+            dup_s_rows = find_duplicate_sanctions(db_sanctions, mode=mode_key)
+            if not dup_s_rows:
+                st.success("✅ 현재 경고/강퇴 기록에서 중복된 항목이 발견되지 않았습니다.")
+            else:
+                dup_only_cnt = sum(1 for r in dup_s_rows if r.get("삭제"))
+                st.warning(f"⚠️ 총 {len(dup_s_rows)}건의 의심 기록(중복분 {dup_only_cnt}건)이 발견되었습니다. 최초 1건(원본)을 제외한 중복분이 자동 체크되어 있습니다.")
+
+                s_dup_disabled = [k for k in dup_s_rows[0].keys() if k != "삭제"]
+                edited_dup_s = st.data_editor(
+                    dup_s_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=s_dup_disabled,
+                    column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
+                    key="admin_dup_s_editor",
+                )
+                del_dup_s_ids = [int(r["id"]) for r in edited_dup_s if r.get("삭제")]
+                if st.button(
+                    f"선택한 중복 경고/강퇴 {len(del_dup_s_ids)}건 일괄 삭제",
+                    type="primary",
+                    disabled=len(del_dup_s_ids) == 0,
+                    use_container_width=True,
+                    key="admin_del_dup_s_btn",
+                ):
+                    deleted = delete_sanctions_bulk_in_db(db_url, del_dup_s_ids)
+                    st.success(f"중복 경고/강퇴 {deleted}건을 정리했습니다.")
+                    st.rerun()
+        else:
+            dup_v_rows = find_duplicate_voicerooms(db_voicerooms, mode=mode_key)
+            if not dup_v_rows:
+                st.success("✅ 현재 보룸 기록에서 중복된 항목이 발견되지 않았습니다.")
+            else:
+                dup_v_only_cnt = sum(1 for r in dup_v_rows if r.get("삭제"))
+                st.warning(f"⚠️ 총 {len(dup_v_rows)}건의 의심 기록(중복분 {dup_v_only_cnt}건)이 발견되었습니다. 최초 1건(원본)을 제외한 중복분이 자동 체크되어 있습니다.")
+
+                v_dup_disabled = [k for k in dup_v_rows[0].keys() if k != "삭제"]
+                edited_dup_v = st.data_editor(
+                    dup_v_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=v_dup_disabled,
+                    column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
+                    key="admin_dup_v_editor",
+                )
+                del_dup_v_ids = [int(r["id"]) for r in edited_dup_v if r.get("삭제")]
+                if st.button(
+                    f"선택한 중복 보룸 {len(del_dup_v_ids)}건 일괄 삭제",
+                    type="primary",
+                    disabled=len(del_dup_v_ids) == 0,
+                    use_container_width=True,
+                    key="admin_del_dup_v_btn",
+                ):
+                    deleted = delete_voicerooms_bulk_in_db(db_url, del_dup_v_ids)
+                    st.success(f"중복 보룸 {deleted}건을 정리했습니다.")
+                    st.rerun()
+
+    # ------------------------------------------
+    # 7-3. 회원가입 승인
+    # ------------------------------------------
+    with admin_sub3:
+        st.markdown("#### ✅ 신규 회원가입 승인 대기 목록")
+        all_users = list_users_in_db(db_url)
+        pending_users = [u for u in all_users if not u.get("is_approved", True)]
+
+        if not pending_users:
+            st.info("현재 승인 대기 중인 회원가입 신청이 없습니다.")
+        else:
+            st.warning(f"승인 대기 인원: **{len(pending_users)}명**")
+            for pu in pending_users:
+                created_str = pu["created_at"].strftime("%Y-%m-%d %H:%M") if hasattr(pu.get("created_at"), "strftime") else str(pu.get("created_at", ""))
+                with st.container(border=True):
+                    p1, p2, p3, p4 = st.columns([3, 2, 1, 1])
+                    p1.markdown(f"**{pu['display_name']}** (`{pu['username']}`)")
+                    p2.caption(f"신청일시: {created_str}")
+                    if p3.button("승인", type="primary", use_container_width=True, key=f"tab_approve_{pu['id']}"):
+                        set_user_approval_in_db(db_url, pu["id"], True)
+                        st.success(f"'{pu['display_name']}' 계정을 승인했습니다.")
+                        st.rerun()
+                    if p4.button("거절(삭제)", use_container_width=True, key=f"tab_reject_{pu['id']}"):
+                        delete_user_in_db(db_url, pu["id"])
+                        st.warning(f"'{pu['display_name']}' 신청을 거절(삭제)했습니다.")
+                        st.rerun()
+
+        st.divider()
+        st.markdown("#### 👤 운영진 계정 직접 생성 (즉시 승인)")
+        with st.form("admin_direct_create_user_form", clear_on_submit=True):
+            cu1, cu2 = st.columns(2)
+            new_user = cu1.text_input("새 아이디 (영문/숫자/_ 3~20자)", placeholder="예: staff01")
+            new_name = cu2.text_input("닉네임 (표시 이름)", placeholder="예: 홍길동")
+            cu3, cu4, cu5 = st.columns(3)
+            new_pw = cu3.text_input("비밀번호 (6자 이상)", type="password")
+            new_pw2 = cu4.text_input("비밀번호 확인", type="password")
+            new_role = cu5.selectbox("초기 직책", ["staff", "MS", "MP"], format_func=format_role_badge)
+            add_btn = st.form_submit_button("계정 즉시 생성", type="primary", use_container_width=True)
+        if add_btn:
+            ok, msg = register_user_in_db(
+                db_url,
+                new_user,
+                new_pw,
+                new_pw2,
+                new_name,
+                new_role,
+                is_approved=True,
+            )
+            (st.success if ok else st.error)(msg)
+            if ok:
+                st.rerun()
+
+    # ------------------------------------------
+    # 7-4. 관리자 설정 (MP / MS 임명 및 권한/계정 관리)
+    # ------------------------------------------
+    with admin_sub4:
+        st.markdown("#### 👑 MP / MS 임명 및 관리자 권한 설정")
+        all_users = list_users_in_db(db_url)
+        approved_users = [u for u in all_users if u.get("is_approved", True)]
+
+        mp_cnt = sum(1 for u in approved_users if u["role"] in ("MP", "admin"))
+        ms_cnt = sum(1 for u in approved_users if u["role"] == "MS")
+        staff_cnt = sum(1 for u in approved_users if u["role"] == "staff")
+
+        ac1, ac2, ac3 = st.columns(3)
+        ac1.metric("MP (총괄)", f"{mp_cnt}명")
+        ac2.metric("MS (부총괄)", f"{ms_cnt}명")
+        ac3.metric("일반 운영진", f"{staff_cnt}명")
+
+        appoint_targets = [u for u in approved_users if u["username"] != "admin"]
+        if appoint_targets:
+            with st.container(border=True):
+                st.markdown("**직책 임명 / 권한 변경**")
+                r1, r2, r3 = st.columns([2, 2, 1])
+                target_u_id = r1.selectbox(
+                    "대상 운영진 선택",
+                    options=[u["id"] for u in appoint_targets],
+                    format_func=lambda uid: next(
+                        f"{u['display_name']} ({u['username']}) - 현재: {format_role_badge(u['role'])}"
+                        for u in appoint_targets
+                        if u["id"] == uid
+                    ),
+                    key="admin_tab_appoint_user",
+                )
+                target_role_choice = r2.selectbox(
+                    "변경할 직책",
+                    options=["MP", "MS", "staff"],
+                    format_func=format_role_badge,
+                    key="admin_tab_appoint_role",
+                )
+                r3.write("")
+                r3.write("")
+                if r3.button("직책 적용", type="primary", use_container_width=True, key="admin_tab_apply_role"):
+                    set_user_role_in_db(db_url, target_u_id, target_role_choice)
+                    st.success(f"{format_role_badge(target_role_choice)} 직책으로 변경되었습니다.")
+                    st.rerun()
+
+        st.markdown("**전체 승인 회원 및 관리자 목록**")
+        for u in approved_users:
+            with st.container(border=True):
+                uc1, uc2, uc3 = st.columns([3, 2, 1])
+                uc1.markdown(f"**{u['display_name']}** (`{u['username']}`)")
+                uc2.write(f"직책: **{format_role_badge(u['role'])}**")
+                if u["username"] == "admin":
+                    uc3.caption("기본 최고관리자")
+                else:
+                    if uc3.button("계정 삭제", use_container_width=True, key=f"admin_tab_del_user_{u['id']}"):
+                        delete_user_in_db(db_url, u["id"])
+                        st.warning(f"'{u['display_name']}' 계정을 삭제했습니다.")
+                        st.rerun()
+
+
+# ==========================================
+# 8. 메인 앱
 # ==========================================
 def main():
     st.set_page_config(page_title="운영진 메모장 관리 시스템", layout="wide")
@@ -935,6 +1292,8 @@ def main():
     has_admin_perm = is_admin_role(current_role)
     active_round_label = get_setting(db_url, "active_round_label", "").strip()
     is_closed_flag = get_setting(db_url, "is_submission_closed", "false") == "true"
+    configured_rooms = get_configured_rooms(db_url)
+    room_options_with_custom = configured_rooms + ["직접입력"]
 
     with st.sidebar:
         st.success(f"접속 중: **{st.session_state['user_name']}** ({format_role_badge(current_role)})")
@@ -956,6 +1315,11 @@ def main():
             st.success("🟢 기록 접수 중")
 
         if has_admin_perm:
+            all_db_users = list_users_in_db(db_url)
+            pending_cnt = sum(1 for u in all_db_users if not u.get("is_approved", True))
+            if pending_cnt > 0:
+                st.warning(f"🔔 회원가입 승인 대기: **{pending_cnt}명** (관리자창 탭 확인)")
+
             st.divider()
             st.subheader("🔒 수동 마감 관리 (MP/MS)")
             new_round_input = st.text_input(
@@ -986,80 +1350,6 @@ def main():
                 st.rerun()
 
             st.divider()
-            st.subheader("👑 MP / MS 임명 및 회원 관리")
-            all_db_users = list_users_in_db(db_url)
-            pending_users = [u for u in all_db_users if not u.get("is_approved", True)]
-            if pending_users:
-                st.warning(f"승인 대기 회원: {len(pending_users)}명")
-                for pu in pending_users:
-                    col_a, col_b, col_c = st.columns([2, 1, 1])
-                    col_a.write(f"**{pu['display_name']}** (`{pu['username']}`)")
-                    if col_b.button("승인", key=f"approve_{pu['id']}"):
-                        set_user_approval_in_db(db_url, pu["id"], True)
-                        st.rerun()
-                    if col_c.button("거절", key=f"reject_{pu['id']}"):
-                        delete_user_in_db(db_url, pu["id"])
-                        st.rerun()
-            else:
-                st.caption("승인 대기 중인 회원이 없습니다.")
-
-            appoint_targets = [u for u in all_db_users if u["username"] != "admin"]
-            if appoint_targets:
-                target_u_id = st.selectbox(
-                    "직책 변경(MP/MS 임명) 대상 선택",
-                    options=[u["id"] for u in appoint_targets],
-                    format_func=lambda uid: next(
-                        f"{u['display_name']} ({u['username']}) - 현재: {format_role_badge(u['role'])}"
-                        for u in appoint_targets
-                        if u["id"] == uid
-                    ),
-                    key="appoint_user_select",
-                )
-                target_role_choice = st.selectbox(
-                    "부여할 직책 선택",
-                    options=["MP", "MS", "staff"],
-                    format_func=format_role_badge,
-                    key="appoint_role_select",
-                )
-                if st.button("직책 임명/변경 적용", type="primary", use_container_width=True):
-                    set_user_role_in_db(db_url, target_u_id, target_role_choice)
-                    st.success(f"{format_role_badge(target_role_choice)} 직책으로 변경되었습니다.")
-                    st.rerun()
-
-            with st.expander("전체 회원 목록 / 삭제"):
-                for u in all_db_users:
-                    status_label = "승인됨" if u.get("is_approved", True) else "대기중"
-                    u_c1, u_c2 = st.columns([3, 1])
-                    u_c1.write(f"{u['display_name']} (`{u['username']}`) · {format_role_badge(u['role'])} · {status_label}")
-                    if u["username"] != "admin":
-                        if u_c2.button("삭제", key=f"del_user_{u['id']}"):
-                            delete_user_in_db(db_url, u["id"])
-                            st.rerun()
-
-            st.divider()
-            st.subheader("👤 운영진 바로 생성 (즉시 승인)")
-            with st.form("add_user_form", clear_on_submit=True):
-                new_user = st.text_input("새 아이디 입력", placeholder="예: staff01")
-                new_name = st.text_input("표시 이름 입력", placeholder="예: 홍길동")
-                new_pw = st.text_input("새 비밀번호 입력(6자 이상)", type="password")
-                new_pw2 = st.text_input("새 비밀번호 확인 입력", type="password")
-                new_role = st.selectbox("직책 선택", ["staff", "MS", "MP"], format_func=format_role_badge)
-                add_btn = st.form_submit_button("계정 즉시 생성", use_container_width=True)
-            if add_btn:
-                ok, msg = register_user_in_db(
-                    db_url,
-                    new_user,
-                    new_pw,
-                    new_pw2,
-                    new_name,
-                    new_role,
-                    is_approved=True,
-                )
-                (st.success if ok else st.error)(msg)
-                if ok:
-                    st.rerun()
-
-            st.divider()
             st.subheader("🗑️ DB 전체 초기화")
             if st.button("저장된 메모 기록 전체 삭제", use_container_width=True):
                 clear_all_logs_in_db(db_url)
@@ -1072,18 +1362,23 @@ def main():
 
     db_sanctions, db_voicerooms = load_logs_from_db(db_url)
 
-    tab_s_in, tab_s_all, tab_v_in, tab_v_all, tab_pass = st.tabs(
-        [
-            "경고 기록 입력",
-            "경고 전체 기록",
-            "보룸 기록 입력",
-            "보룸 전체 기록",
-            "통과 여부",
-        ]
-    )
+    base_tab_names = [
+        "경고 기록 입력",
+        "경고 전체 기록",
+        "보룸 기록 입력",
+        "보룸 전체 기록",
+        "통과 여부",
+    ]
+    if has_admin_perm:
+        tabs = st.tabs(base_tab_names + ["🛠️ 관리자창"])
+        tab_s_in, tab_s_all, tab_v_in, tab_v_all, tab_pass, tab_admin = tabs
+    else:
+        tabs = st.tabs(base_tab_names)
+        tab_s_in, tab_s_all, tab_v_in, tab_v_all, tab_pass = tabs
+        tab_admin = None
 
     # ==========================================
-    # 탭 1: 경고 기록 입력 (메모장 붙여넣기 + 체크박스 방식 단건 입력)
+    # 탭 1: 경고 기록 입력
     # ==========================================
     with tab_s_in:
         st.subheader("✍️ 경고/강퇴 기록 입력")
@@ -1107,10 +1402,10 @@ def main():
                     m_s_time = ms3.text_input("조치시간 입력", value=datetime.now().strftime("%H:%M"))
 
                     st.markdown("**방 선택 (체크박스)**")
-                    room_cols = st.columns(len(ROOM_OPTIONS))
+                    room_cols = st.columns(min(len(room_options_with_custom), 7))
                     checked_rooms = []
-                    for idx, r_opt in enumerate(ROOM_OPTIONS):
-                        if room_cols[idx].checkbox(r_opt, key=f"s_room_chk_{r_opt}"):
+                    for idx, r_opt in enumerate(room_options_with_custom):
+                        if room_cols[idx % len(room_cols)].checkbox(r_opt, key=f"s_room_chk_{idx}_{r_opt}"):
                             checked_rooms.append(r_opt)
                     custom_s_room = st.text_input("방 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 5번방")
 
@@ -1187,7 +1482,7 @@ def main():
                         st.rerun()
 
     # ==========================================
-    # 탭 2: 경고 전체 기록 (기록 검색 강화)
+    # 탭 2: 경고 전체 기록
     # ==========================================
     with tab_s_all:
         st.subheader(f"📁 경고/강퇴 전체 기록 ({len(db_sanctions)}건)")
@@ -1295,7 +1590,7 @@ def main():
             st.info("표시할 경고/강퇴 기록이 없습니다.")
 
     # ==========================================
-    # 탭 3: 보룸 기록 입력 (체크박스 방식 단건 입력 + 메모장 붙여넣기)
+    # 탭 3: 보룸 기록 입력
     # ==========================================
     with tab_v_in:
         st.subheader("✍️ 보룸 기록 입력")
@@ -1319,10 +1614,10 @@ def main():
                     m_v_end = mv3.text_input("종료시간 입력", value=datetime.now().strftime("%H:%M"))
 
                     st.markdown("**방 선택 (체크박스)**")
-                    v_room_cols = st.columns(len(ROOM_OPTIONS))
+                    v_room_cols = st.columns(min(len(room_options_with_custom), 7))
                     v_checked_rooms = []
-                    for idx, r_opt in enumerate(ROOM_OPTIONS):
-                        if v_room_cols[idx].checkbox(r_opt, key=f"v_room_chk_{r_opt}"):
+                    for idx, r_opt in enumerate(room_options_with_custom):
+                        if v_room_cols[idx % len(v_room_cols)].checkbox(r_opt, key=f"v_room_chk_{idx}_{r_opt}"):
                             v_checked_rooms.append(r_opt)
                     custom_v_room = st.text_input("방 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 보룸2")
 
@@ -1394,7 +1689,7 @@ def main():
                         st.rerun()
 
     # ==========================================
-    # 탭 4: 보룸 전체 기록 (기록 검색 강화)
+    # 탭 4: 보룸 전체 기록
     # ==========================================
     with tab_v_all:
         st.subheader(f"📁 보룸 전체 기록 ({len(db_voicerooms)}건)")
@@ -1505,7 +1800,7 @@ def main():
             st.info("표시할 보룸 기록이 없습니다.")
 
     # ==========================================
-    # 탭 5: 통과 여부 (사용자 검색 추가)
+    # 탭 5: 통과 여부
     # ==========================================
     with tab_pass:
         st.subheader("✅ 주차별 세이프 기준 통과 여부 및 가산/감점 집계")
@@ -1587,6 +1882,18 @@ def main():
             )
         else:
             st.info("선택한 주차에 집계할 기록이 없습니다.")
+
+    # ==========================================
+    # 탭 6: 🛠️ 관리자창 (MP / MS 전용)
+    # ==========================================
+    if tab_admin is not None:
+        with tab_admin:
+            render_admin_panel(
+                db_url=db_url,
+                db_sanctions=db_sanctions,
+                db_voicerooms=db_voicerooms,
+                configured_rooms=configured_rooms,
+            )
 
 
 if __name__ == "__main__":
