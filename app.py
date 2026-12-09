@@ -273,8 +273,7 @@ def is_rule_or_header_line(line: str) -> bool:
 
 def split_concatenated_entries(text: str) -> List[str]:
     pattern = re.compile(
-        r"(?<!^)(?<!
-)(?=(?:[가-힣A-Za-z0-9_.\-❤️★☆\s]{1,20}?)/\d{2,4}\.\d{1,2}\.\d{1,2})"
+        r"(?<!^)(?<!\n)(?=(?:[가-힣A-Za-z0-9_.\-❤️★☆\s]{1,20}?)/\d{2,4}\.\d{1,2}\.\d{1,2})"
     )
     parts = pattern.split(text)
     return [p.strip() for p in parts if p.strip()]
