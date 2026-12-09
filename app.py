@@ -2,7 +2,6 @@ import csv
 import hashlib
 import hmac
 import io
-import json
 import math
 import os
 import re
@@ -60,6 +59,14 @@ SAMPLE_VOICEROOM_TEXT = """*** 보룸 메모장 ***
 ✴️ 가산점 기준 ❕️주당 50시간 이상❕️
 😁 성공시 10시간당 가점 5점"""
 
+ROOM_OPTIONS = ["1번방", "2번방", "3번방", "4번방", "보룸", "전체방", "직접입력"]
+SANCTION_REASON_OPTIONS = ["내풀", "도배", "시비", "욕설", "규칙위반", "강퇴", "직접입력"]
+ROLE_LABELS = {
+    "MP": "MP (총괄)",
+    "MS": "MS (부총괄)",
+    "staff": "일반 운영진",
+}
+
 
 # ==========================================
 # 1. 비밀번호 해시 & DB 연결 (psycopg2)
@@ -98,6 +105,16 @@ def get_conn(db_url: str):
         raise
     finally:
         conn.close()
+
+
+def is_admin_role(role: str) -> bool:
+    return role in ("MP", "MS", "admin")
+
+
+def format_role_badge(role: str) -> str:
+    if role == "admin":
+        return "MP (기본관리자)"
+    return ROLE_LABELS.get(role, role)
 
 
 def init_db(db_url: str) -> None:
@@ -145,10 +162,17 @@ def init_db(db_url: str) -> None:
         created_by TEXT NOT NULL DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+        setting_key TEXT PRIMARY KEY,
+        setting_value TEXT NOT NULL DEFAULT '',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     """
     with get_conn(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute(schema_sql)
+            cur.execute("UPDATE app_users SET role = 'MP' WHERE role = 'admin'")
             cur.execute("SELECT id FROM app_users WHERE username = %s", ("admin",))
             if not cur.fetchone():
                 cur.execute(
@@ -156,8 +180,31 @@ def init_db(db_url: str) -> None:
                     INSERT INTO app_users (username, password_hash, display_name, role, is_approved)
                     VALUES (%s, %s, %s, %s, TRUE)
                     """,
-                    ("admin", hash_password("changeme123"), "총괄 관리자", "admin"),
+                    ("admin", hash_password("changeme123"), "총괄 관리자", "MP"),
                 )
+        conn.commit()
+
+
+def get_setting(db_url: str, key: str, default: str = "") -> str:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT setting_value FROM app_settings WHERE setting_key = %s", (key,))
+            row = cur.fetchone()
+            return row["setting_value"] if row else default
+
+
+def set_setting(db_url: str, key: str, value: str) -> None:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO app_settings (setting_key, setting_value, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (setting_key)
+                DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()
+                """,
+                (key, value),
+            )
         conn.commit()
 
 
@@ -226,7 +273,8 @@ def is_rule_or_header_line(line: str) -> bool:
 
 def split_concatenated_entries(text: str) -> List[str]:
     pattern = re.compile(
-        r"(?<!^)(?<!\n)(?=(?:[가-힣A-Za-z0-9_.\-❤️★☆\s]{1,20}?)/\d{2,4}\.\d{1,2}\.\d{1,2})"
+        r"(?<!^)(?<!
+)(?=(?:[가-힣A-Za-z0-9_.\-❤️★☆\s]{1,20}?)/\d{2,4}\.\d{1,2}\.\d{1,2})"
     )
     parts = pattern.split(text)
     return [p.strip() for p in parts if p.strip()]
@@ -368,14 +416,16 @@ def parse_memo_text(
 
 
 # ==========================================
-# 3. DB CRUD (회원가입/승인, 생성, 조회, 수정, 삭제)
+# 3. DB CRUD (회원가입/승인/임명, 수동마감, 기록 CRUD)
 # ==========================================
-def save_sanctions_to_db(db_url: str, sanctions: List[Dict[str, str]], created_by: str) -> int:
+def save_sanctions_to_db(db_url: str, sanctions: List[Dict[str, str]], created_by: str, override_week: str = "") -> int:
     inserted = 0
     with get_conn(db_url) as conn:
         with conn.cursor() as cur:
             for s in sanctions:
-                wk = s.get("week_key") or get_week_key_wed_deadline(parse_date_and_time(s.get("date", ""), s.get("time", "")))
+                wk = override_week.strip() or s.get("week_key") or get_week_key_wed_deadline(
+                    parse_date_and_time(s.get("date", ""), s.get("time", ""))
+                )
                 cur.execute(
                     """
                     INSERT INTO sanction_logs
@@ -384,13 +434,13 @@ def save_sanctions_to_db(db_url: str, sanctions: List[Dict[str, str]], created_b
                     """,
                     (
                         wk,
-                        s["category"],
+                        s.get("category", "경고/강퇴"),
                         s["user"],
-                        s["date"],
-                        s["time"],
-                        s["room"],
-                        s["reason"],
-                        s["raw"],
+                        s.get("date", ""),
+                        s.get("time", ""),
+                        s.get("room", ""),
+                        s.get("reason", ""),
+                        s.get("raw", ""),
                         created_by,
                     ),
                 )
@@ -399,11 +449,12 @@ def save_sanctions_to_db(db_url: str, sanctions: List[Dict[str, str]], created_b
     return inserted
 
 
-def save_voicerooms_to_db(db_url: str, voicerooms: List[Dict[str, Any]], created_by: str) -> int:
+def save_voicerooms_to_db(db_url: str, voicerooms: List[Dict[str, Any]], created_by: str, override_week: str = "") -> int:
     inserted = 0
     with get_conn(db_url) as conn:
         with conn.cursor() as cur:
             for v in voicerooms:
+                wk = override_week.strip() or v.get("week_key", "미분류")
                 cur.execute(
                     """
                     INSERT INTO voiceroom_logs
@@ -411,14 +462,14 @@ def save_voicerooms_to_db(db_url: str, voicerooms: List[Dict[str, Any]], created
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
-                        v["week_key"],
+                        wk,
                         v["user"],
-                        v["room"],
-                        v["period"],
-                        v["end_time"],
-                        v["duration_str"],
-                        v["duration_hours"],
-                        v["raw"],
+                        v.get("room", ""),
+                        v.get("period", ""),
+                        v.get("end_time", ""),
+                        v.get("duration_str", ""),
+                        float(v.get("duration_hours", 0.0)),
+                        v.get("raw", ""),
                         created_by,
                     ),
                 )
@@ -627,8 +678,8 @@ def register_user_in_db(
         conn.commit()
 
     if is_approved:
-        return True, f"계정 '{username}'이 생성되었습니다."
-    return True, "회원가입 신청이 완료되었습니다. 관리자 승인 후 로그인할 수 있습니다."
+        return True, f"계정 '{username}' ({format_role_badge(role)})이 생성되었습니다."
+    return True, "회원가입 신청이 완료되었습니다. MP/MS 승인 후 로그인할 수 있습니다."
 
 
 def list_users_in_db(db_url: str) -> List[Dict[str, Any]]:
@@ -638,7 +689,9 @@ def list_users_in_db(db_url: str) -> List[Dict[str, Any]]:
                 """
                 SELECT id, username, display_name, role, is_approved, created_at
                 FROM app_users
-                ORDER BY is_approved ASC, id ASC
+                ORDER BY is_approved ASC,
+                         CASE role WHEN 'MP' THEN 1 WHEN 'MS' THEN 2 ELSE 3 END ASC,
+                         id ASC
                 """
             )
             return [dict(r) for r in cur.fetchall()]
@@ -648,6 +701,13 @@ def set_user_approval_in_db(db_url: str, user_id: int, approve: bool) -> None:
     with get_conn(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE app_users SET is_approved = %s WHERE id = %s", (approve, user_id))
+        conn.commit()
+
+
+def set_user_role_in_db(db_url: str, user_id: int, new_role: str) -> None:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE app_users SET role = %s WHERE id = %s AND username != 'admin'", (new_role, user_id))
         conn.commit()
 
 
@@ -673,7 +733,7 @@ def authenticate_user_db(db_url: str, username: str, password: str) -> Tuple[Opt
             if not row or not verify_password(password, row["password_hash"]):
                 return None, "아이디 또는 비밀번호가 올바르지 않습니다."
             if not row.get("is_approved", True):
-                return None, "관리자 승인 대기 중인 계정입니다. 승인 후 로그인해 주세요."
+                return None, "관리자(MP/MS) 승인 대기 중인 계정입니다. 승인 후 로그인해 주세요."
             return (
                 {
                     "username": row["username"],
@@ -747,7 +807,6 @@ def evaluate_pass_status(
         s_cnt = data["경고/강퇴 수"]
         v_hrs = data["보룸 시간(h)"]
 
-        # 경고/강퇴 판정
         if s_cnt >= sanction_safe:
             s_pass = "✅ 통과"
             if s_cnt >= sanction_bonus_start:
@@ -758,7 +817,6 @@ def evaluate_pass_status(
             s_pass = f"❌ 미달 (-{sanction_safe - s_cnt}명)"
             s_score = sanction_penalty_pts
 
-        # 보룸 판정
         if v_hrs >= vr_safe:
             v_pass = "✅ 통과"
             if v_hrs >= vr_bonus_start:
@@ -769,7 +827,6 @@ def evaluate_pass_status(
             v_pass = f"❌ 미달 (-{round(vr_safe - v_hrs, 2)}h)"
             v_score = vr_penalty_pts
 
-        # 종합 판정 (둘 중 하나라도 통과 또는 모두 통과 기준 표시)
         if s_cnt >= sanction_safe and v_hrs >= vr_safe:
             overall = "🏆 모두 통과"
         elif s_cnt >= sanction_safe or v_hrs >= vr_safe:
@@ -837,7 +894,7 @@ def render_auth_screen(db_url: str) -> bool:
                 st.error(err_msg)
 
     with signup_tab:
-        st.caption("회원가입 신청 후 관리자 승인(`admin` 계정)이 완료되면 로그인할 수 있습니다.")
+        st.caption("회원가입 신청 후 MP 또는 MS 승인 완료 시 로그인할 수 있습니다.")
         with st.form("signup_form"):
             reg_username = st.text_input("아이디 (영문/숫자/_ 3~20자)")
             reg_display_name = st.text_input("닉네임 (표시 이름)")
@@ -864,7 +921,7 @@ def render_auth_screen(db_url: str) -> bool:
 
 
 # ==========================================
-# 6. 메인 앱 (5개 전용 탭 구성)
+# 6. 메인 앱 (5개 전용 탭 + 사이드바 MP/MS 관리 및 수동 마감)
 # ==========================================
 def main():
     st.set_page_config(page_title="운영진 메모장 관리 시스템", layout="wide")
@@ -875,16 +932,62 @@ def main():
 
     init_db(db_url)
 
+    current_role = st.session_state.get("role", "staff")
+    has_admin_perm = is_admin_role(current_role)
+    active_round_label = get_setting(db_url, "active_round_label", "").strip()
+    is_closed_flag = get_setting(db_url, "is_submission_closed", "false") == "true"
+
     with st.sidebar:
-        st.success(f"접속 중: **{st.session_state['user_name']}** ({st.session_state['role']})")
+        st.success(f"접속 중: **{st.session_state['user_name']}** ({format_role_badge(current_role)})")
         if st.button("로그아웃", use_container_width=True):
             for key in ("authenticated", "username", "user_name", "role"):
                 st.session_state.pop(key, None)
             st.rerun()
 
-        if st.session_state.get("role") == "admin":
+        st.divider()
+        st.subheader("⏱️ 현재 마감 주차 상태")
+        if active_round_label:
+            st.info(f"적용 회차: **{active_round_label}**")
+        else:
+            st.caption("적용 회차: 자동(수요일 22시 기준)")
+
+        if is_closed_flag:
+            st.error("🔒 현재 기록 마감 상태입니다.")
+        else:
+            st.success("🟢 기록 접수 중")
+
+        if has_admin_perm:
             st.divider()
-            st.subheader("👥 회원 승인 및 계정 관리")
+            st.subheader("🔒 수동 마감 관리 (MP/MS)")
+            new_round_input = st.text_input(
+                "현재 회차 라벨 지정 (비우면 자동 날짜 계산)",
+                value=active_round_label,
+                placeholder="예: 12월 2주차 수동마감",
+            )
+            c_m1, c_m2 = st.columns(2)
+            if c_m1.button("회차 적용", use_container_width=True):
+                set_setting(db_url, "active_round_label", new_round_input.strip())
+                st.success("회차 라벨을 반영했습니다.")
+                st.rerun()
+
+            if not is_closed_flag:
+                if c_m2.button("지금 수동 마감", type="primary", use_container_width=True):
+                    set_setting(db_url, "is_submission_closed", "true")
+                    st.rerun()
+            else:
+                if c_m2.button("마감 해제(재오픈)", use_container_width=True):
+                    set_setting(db_url, "is_submission_closed", "false")
+                    st.rerun()
+
+            if st.button("다음 주차로 새 회차 시작 (자동 전환)", use_container_width=True):
+                next_label = f"수동마감_{datetime.now().strftime('%y.%m.%d_%H:%M')}"
+                set_setting(db_url, "active_round_label", next_label)
+                set_setting(db_url, "is_submission_closed", "false")
+                st.success(f"새 회차({next_label})가 시작되었습니다.")
+                st.rerun()
+
+            st.divider()
+            st.subheader("👑 MP / MS 임명 및 회원 관리")
             all_db_users = list_users_in_db(db_url)
             pending_users = [u for u in all_db_users if not u.get("is_approved", True)]
             if pending_users:
@@ -901,11 +1004,34 @@ def main():
             else:
                 st.caption("승인 대기 중인 회원이 없습니다.")
 
+            appoint_targets = [u for u in all_db_users if u["username"] != "admin"]
+            if appoint_targets:
+                target_u_id = st.selectbox(
+                    "직책 변경(MP/MS 임명) 대상 선택",
+                    options=[u["id"] for u in appoint_targets],
+                    format_func=lambda uid: next(
+                        f"{u['display_name']} ({u['username']}) - 현재: {format_role_badge(u['role'])}"
+                        for u in appoint_targets
+                        if u["id"] == uid
+                    ),
+                    key="appoint_user_select",
+                )
+                target_role_choice = st.selectbox(
+                    "부여할 직책 선택",
+                    options=["MP", "MS", "staff"],
+                    format_func=format_role_badge,
+                    key="appoint_role_select",
+                )
+                if st.button("직책 임명/변경 적용", type="primary", use_container_width=True):
+                    set_user_role_in_db(db_url, target_u_id, target_role_choice)
+                    st.success(f"{format_role_badge(target_role_choice)} 직책으로 변경되었습니다.")
+                    st.rerun()
+
             with st.expander("전체 회원 목록 / 삭제"):
                 for u in all_db_users:
                     status_label = "승인됨" if u.get("is_approved", True) else "대기중"
                     u_c1, u_c2 = st.columns([3, 1])
-                    u_c1.write(f"{u['display_name']} (`{u['username']}`) · {u['role']} · {status_label}")
+                    u_c1.write(f"{u['display_name']} (`{u['username']}`) · {format_role_badge(u['role'])} · {status_label}")
                     if u["username"] != "admin":
                         if u_c2.button("삭제", key=f"del_user_{u['id']}"):
                             delete_user_in_db(db_url, u["id"])
@@ -913,12 +1039,12 @@ def main():
 
             st.divider()
             st.subheader("👤 운영진 바로 생성 (즉시 승인)")
-            with st.form("add_user_form"):
-                new_user = st.text_input("새 아이디")
-                new_pw = st.text_input("새 비밀번호(6자 이상)", type="password")
-                new_pw2 = st.text_input("새 비밀번호 확인", type="password")
-                new_name = st.text_input("표시 이름")
-                new_role = st.selectbox("권한", ["staff", "admin"])
+            with st.form("add_user_form", clear_on_submit=True):
+                new_user = st.text_input("새 아이디 입력", placeholder="예: staff01")
+                new_name = st.text_input("표시 이름 입력", placeholder="예: 홍길동")
+                new_pw = st.text_input("새 비밀번호 입력(6자 이상)", type="password")
+                new_pw2 = st.text_input("새 비밀번호 확인 입력", type="password")
+                new_role = st.selectbox("직책 선택", ["staff", "MS", "MP"], format_func=format_role_badge)
                 add_btn = st.form_submit_button("계정 즉시 생성", use_container_width=True)
             if add_btn:
                 ok, msg = register_user_in_db(
@@ -942,6 +1068,8 @@ def main():
                 st.rerun()
 
     st.title("📋 운영진 메모장 관리 시스템")
+    if is_closed_flag:
+        st.warning("🔒 현재 MP/MS에 의해 **수동 마감** 처리된 상태입니다. 일반 운영진의 신규 기록 입력이 제한됩니다.")
 
     db_sanctions, db_voicerooms = load_logs_from_db(db_url)
 
@@ -956,278 +1084,429 @@ def main():
     )
 
     # ==========================================
-    # 탭 1: 경고 기록 입력
+    # 탭 1: 경고 기록 입력 (메모장 붙여넣기 + 체크박스 방식 단건 입력)
     # ==========================================
     with tab_s_in:
-        st.subheader("✍️ 경고/강퇴 메모장 입력")
-        st.caption("형식: 이름/조치일/조치시간/방/사유 (여러 줄 또는 이어붙인 메모장 붙여넣기 지원)")
-        sanction_text = st.text_area(
-            "경고/강퇴 메모장 내용",
-            value=SAMPLE_SANCTION_TEXT,
-            height=280,
-            key="input_sanction_area",
-        )
-        parsed_s, _, unparsed_s = parse_memo_text(sanction_text, default_section="sanction")
+        st.subheader("✍️ 경고/강퇴 기록 입력")
 
-        st.info(f"파싱 미리보기: **경고/강퇴 {len(parsed_s)}건** 인식됨 · 미분류 {len(unparsed_s)}줄")
-        if parsed_s:
-            with st.expander("인식된 경고/강퇴 미리보기", expanded=True):
-                st.dataframe(parsed_s, use_container_width=True, hide_index=True)
-        if unparsed_s:
-            with st.expander("미분류 줄 확인"):
-                st.write(unparsed_s)
+        if is_closed_flag and not has_admin_perm:
+            st.error("마감되어 새로운 기록을 입력할 수 없습니다. MP/MS에게 문의하세요.")
+        else:
+            s_mode = st.radio(
+                "입력 방식 선택",
+                ["항목별 체크박스 입력(단건)", "메모장 일괄 붙여넣기"],
+                horizontal=True,
+                key="s_input_mode",
+            )
 
-        if st.button("경고/강퇴 기록 DB에 저장", type="primary", key="save_sanctions_btn"):
-            if not parsed_s:
-                st.warning("저장할 유효한 경고/강퇴 기록이 없습니다.")
+            if s_mode == "항목별 체크박스 입력(단건)":
+                st.caption("방과 사유는 체크박스로 선택하고, 필요한 경우만 직접입력란을 사용하세요.")
+                with st.form("manual_sanction_form", clear_on_submit=True):
+                    ms1, ms2, ms3 = st.columns(3)
+                    m_s_user = ms1.text_input("이름 입력", placeholder="예: 홍길동")
+                    m_s_date = ms2.text_input("조치일 입력", value=datetime.now().strftime("%y.%m.%d"))
+                    m_s_time = ms3.text_input("조치시간 입력", value=datetime.now().strftime("%H:%M"))
+
+                    st.markdown("**방 선택 (체크박스)**")
+                    room_cols = st.columns(len(ROOM_OPTIONS))
+                    checked_rooms = []
+                    for idx, r_opt in enumerate(ROOM_OPTIONS):
+                        if room_cols[idx].checkbox(r_opt, key=f"s_room_chk_{r_opt}"):
+                            checked_rooms.append(r_opt)
+                    custom_s_room = st.text_input("방 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 5번방")
+
+                    st.markdown("**사유 선택 (체크박스 - 복수 선택 가능)**")
+                    reason_cols = st.columns(len(SANCTION_REASON_OPTIONS))
+                    checked_reasons = []
+                    for idx, rsn_opt in enumerate(SANCTION_REASON_OPTIONS):
+                        if reason_cols[idx].checkbox(rsn_opt, key=f"s_rsn_chk_{rsn_opt}"):
+                            checked_reasons.append(rsn_opt)
+                    custom_s_reason = st.text_input("사유 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 타방 홍보")
+
+                    m_s_submit = st.form_submit_button("경고/강퇴 단건 저장", type="primary", use_container_width=True)
+
+                if m_s_submit:
+                    if not m_s_user.strip():
+                        st.error("이름을 입력해 주세요.")
+                    else:
+                        final_rooms = [r for r in checked_rooms if r != "직접입력"]
+                        if "직접입력" in checked_rooms and custom_s_room.strip():
+                            final_rooms.append(custom_s_room.strip())
+                        room_str = ", ".join(final_rooms) if final_rooms else custom_s_room.strip()
+
+                        final_reasons = [r for r in checked_reasons if r != "직접입력"]
+                        if "직접입력" in checked_reasons and custom_s_reason.strip():
+                            final_reasons.append(custom_s_reason.strip())
+                        reason_str = ", ".join(final_reasons) if final_reasons else custom_s_reason.strip()
+
+                        dt = parse_date_and_time(m_s_date, m_s_time)
+                        wk = active_round_label or get_week_key_wed_deadline(dt)
+                        raw_line = "/".join(
+                            [x.strip() for x in (m_s_user, m_s_date, m_s_time, room_str, reason_str) if x.strip()]
+                        )
+                        single_s = [
+                            {
+                                "week_key": wk,
+                                "category": "경고/강퇴",
+                                "user": m_s_user.strip(),
+                                "date": m_s_date.strip(),
+                                "time": m_s_time.strip(),
+                                "room": room_str,
+                                "reason": reason_str,
+                                "raw": raw_line,
+                            }
+                        ]
+                        save_sanctions_to_db(db_url, single_s, st.session_state["username"], override_week=active_round_label)
+                        st.success(f"'{m_s_user.strip()}' 경고/강퇴 기록 1건을 저장했습니다.")
+                        st.rerun()
             else:
-                cnt = save_sanctions_to_db(db_url, parsed_s, st.session_state["username"])
-                st.success(f"Supabase에 경고/강퇴 {cnt}건을 저장했습니다.")
-                st.rerun()
+                st.caption("형식: 이름/조치일/조치시간/방/사유 (여러 줄 또는 이어붙인 메모장 붙여넣기 지원)")
+                sanction_text = st.text_area(
+                    "경고/강퇴 메모장 내용 입력",
+                    value=SAMPLE_SANCTION_TEXT,
+                    height=240,
+                    key="input_sanction_area",
+                )
+                parsed_s, _, unparsed_s = parse_memo_text(sanction_text, default_section="sanction")
+
+                st.info(f"파싱 미리보기: **경고/강퇴 {len(parsed_s)}건** 인식됨 · 미분류 {len(unparsed_s)}줄")
+                if parsed_s:
+                    with st.expander("인식된 경고/강퇴 미리보기", expanded=True):
+                        st.dataframe(parsed_s, use_container_width=True, hide_index=True)
+                if unparsed_s:
+                    with st.expander("미분류 줄 확인"):
+                        st.write(unparsed_s)
+
+                if st.button("경고/강퇴 기록 DB에 저장", type="primary", key="save_sanctions_btn"):
+                    if not parsed_s:
+                        st.warning("저장할 유효한 경고/강퇴 기록이 없습니다.")
+                    else:
+                        cnt = save_sanctions_to_db(
+                            db_url, parsed_s, st.session_state["username"], override_week=active_round_label
+                        )
+                        st.success(f"Supabase에 경고/강퇴 {cnt}건을 저장했습니다.")
+                        st.rerun()
 
     # ==========================================
-    # 탭 2: 경고 전체 기록
+    # 탭 2: 경고 전체 기록 (기록 검색 강화)
     # ==========================================
     with tab_s_all:
         st.subheader(f"📁 경고/강퇴 전체 기록 ({len(db_sanctions)}건)")
-        if db_sanctions:
-            sf1, sf2, sf3, sf4 = st.columns(4)
-            s_users = sorted({s["user"] for s in db_sanctions if s.get("user")})
-            s_rooms = sorted({s["room"] for s in db_sanctions if s.get("room")})
-            s_weeks = sorted({s.get("week_key", "미분류") for s in db_sanctions if s.get("week_key")})
 
-            sel_s_week = sf1.selectbox("주차 필터", ["전체"] + s_weeks, key="filter_s_week")
-            sel_s_user = sf2.selectbox("사용자 필터", ["전체"] + s_users, key="filter_s_user")
-            sel_s_room = sf3.selectbox("방 필터", ["전체"] + s_rooms, key="filter_s_room")
-            sel_s_kw = sf4.text_input("사유/원문 검색", placeholder="예: 내풀, 시비", key="filter_s_kw")
-
-            filtered_s = [
-                s
-                for s in db_sanctions
-                if (sel_s_week == "전체" or s.get("week_key") == sel_s_week)
-                and (sel_s_user == "전체" or s.get("user") == sel_s_user)
-                and (sel_s_room == "전체" or s.get("room") == sel_s_room)
-                and (
-                    not sel_s_kw.strip()
-                    or sel_s_kw.strip().lower()
-                    in f"{s.get('user', '')} {s.get('room', '')} {s.get('reason', '')} {s.get('raw', '')}".lower()
-                )
-            ]
-
-            st.caption(f"조회 결과: {len(filtered_s)}건 · 왼쪽 '삭제' 체크박스를 선택해 일괄 삭제할 수 있습니다.")
-            if filtered_s:
-                s_editor_rows = build_selectable_rows(filtered_s)
-                s_disabled_cols = [k for k in s_editor_rows[0].keys() if k != "삭제"]
-                edited_s_rows = st.data_editor(
-                    s_editor_rows,
-                    use_container_width=True,
-                    hide_index=True,
-                    disabled=s_disabled_cols,
-                    column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
-                    key="sanction_all_editor",
-                )
-                selected_s_ids = [int(r["id"]) for r in edited_s_rows if r.get("삭제")]
-
-                sb1, sb2 = st.columns([1, 3])
-                if sb1.button(
-                    f"선택한 {len(selected_s_ids)}건 일괄 삭제",
-                    type="primary",
-                    disabled=len(selected_s_ids) == 0,
-                    use_container_width=True,
-                    key="bulk_del_s_all",
-                ):
-                    deleted = delete_sanctions_bulk_in_db(db_url, selected_s_ids)
-                    st.success(f"경고/강퇴 {deleted}건을 일괄 삭제했습니다.")
-                    st.rerun()
-
-                sb2.download_button(
-                    "경고/강퇴 CSV 다운로드",
-                    data=rows_to_csv_bytes(filtered_s),
-                    file_name="sanctions_all.csv",
-                    mime="text/csv",
-                )
-
-                st.markdown("#### ✏️ 경고/강퇴 단건 수정 또는 삭제")
-                s_by_id = {s["id"]: s for s in filtered_s}
-                target_s_id = st.selectbox(
-                    "수정/삭제할 기록 선택",
-                    options=list(s_by_id.keys()),
-                    format_func=lambda rid: (
-                        f"#{rid} | [{s_by_id[rid].get('week_key', '미분류')}] {s_by_id[rid]['user']} | "
-                        f"{s_by_id[rid]['date']} | {s_by_id[rid]['room']} | {s_by_id[rid]['reason']}"
-                    ),
-                    key="edit_s_select",
-                )
-                cur_s = s_by_id[target_s_id]
-
-                with st.form("edit_s_form"):
-                    e1, e2, e3, e4 = st.columns(4)
-                    u_week = e1.text_input("주차", value=cur_s.get("week_key", "미분류"))
-                    u_cat = e2.text_input("구분", value=cur_s.get("category", "경고/강퇴"))
-                    u_user = e3.text_input("사용자", value=cur_s.get("user", ""))
-                    u_room = e4.text_input("방", value=cur_s.get("room", ""))
-
-                    e5, e6, e7 = st.columns(3)
-                    u_date = e5.text_input("조치일", value=cur_s.get("date", ""))
-                    u_time = e6.text_input("조치시간", value=cur_s.get("time", ""))
-                    u_reason = e7.text_input("사유", value=cur_s.get("reason", ""))
-
-                    bc1, bc2 = st.columns(2)
-                    save_s = bc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
-                    del_s = bc2.form_submit_button("기록 삭제", use_container_width=True)
-
-                if save_s:
-                    update_sanction_in_db(db_url, target_s_id, u_week, u_cat, u_user, u_date, u_time, u_room, u_reason)
-                    st.success(f"경고/강퇴 #{target_s_id} 수정 완료")
-                    st.rerun()
-                if del_s:
-                    delete_sanction_in_db(db_url, target_s_id)
-                    st.success(f"경고/강퇴 #{target_s_id} 삭제 완료")
-                    st.rerun()
-            else:
-                st.info("필터 조건에 맞는 경고/강퇴 기록이 없습니다.")
-        else:
-            st.info("저장된 경고/강퇴 기록이 없습니다.")
-
-    # ==========================================
-    # 탭 3: 보룸 기록 입력
-    # ==========================================
-    with tab_v_in:
-        st.subheader("✍️ 보룸 메모장 입력")
-        st.caption("형식: 이름/방/시작일~종료일/종료시간/얼마나 했는가 (예: 홍길동/1번방/26.12.03~26.12.09/21:30/45:20:00)")
-        voiceroom_text = st.text_area(
-            "보룸 메모장 내용",
-            value=SAMPLE_VOICEROOM_TEXT,
-            height=280,
-            key="input_voiceroom_area",
+        search_s_main = st.text_input(
+            "🔍 경고/강퇴 통합 기록 검색 (이름, 방, 사유, 날짜, 작성자 등)",
+            placeholder="검색어를 입력하세요...",
+            key="search_s_main",
         )
-        _, parsed_v, unparsed_v = parse_memo_text(voiceroom_text, default_section="voiceroom")
 
-        st.info(f"파싱 미리보기: **보룸 {len(parsed_v)}건** 인식됨 · 미분류 {len(unparsed_v)}줄")
-        if parsed_v:
-            with st.expander("인식된 보룸 기록 미리보기", expanded=True):
-                st.dataframe(parsed_v, use_container_width=True, hide_index=True)
-        if unparsed_v:
-            with st.expander("미분류 줄 확인"):
-                st.write(unparsed_v)
+        sf1, sf2, sf3 = st.columns(3)
+        s_users = sorted({s["user"] for s in db_sanctions if s.get("user")})
+        s_rooms = sorted({s["room"] for s in db_sanctions if s.get("room")})
+        s_weeks = sorted({s.get("week_key", "미분류") for s in db_sanctions if s.get("week_key")})
 
-        if st.button("보룸 기록 DB에 저장", type="primary", key="save_voicerooms_btn"):
-            if not parsed_v:
-                st.warning("저장할 유효한 보룸 기록이 없습니다.")
-            else:
-                cnt = save_voicerooms_to_db(db_url, parsed_v, st.session_state["username"])
-                st.success(f"Supabase에 보룸 {cnt}건을 저장했습니다.")
+        sel_s_week = sf1.selectbox("주차 필터", ["전체"] + s_weeks, key="filter_s_week")
+        sel_s_user = sf2.selectbox("사용자 필터", ["전체"] + s_users, key="filter_s_user")
+        sel_s_room = sf3.selectbox("방 필터", ["전체"] + s_rooms, key="filter_s_room")
+
+        kw_s = search_s_main.strip().lower()
+        filtered_s = [
+            s
+            for s in db_sanctions
+            if (sel_s_week == "전체" or s.get("week_key") == sel_s_week)
+            and (sel_s_user == "전체" or s.get("user") == sel_s_user)
+            and (sel_s_room == "전체" or s.get("room") == sel_s_room)
+            and (
+                not kw_s
+                or kw_s
+                in f"{s.get('user', '')} {s.get('date', '')} {s.get('time', '')} {s.get('room', '')} {s.get('reason', '')} {s.get('raw', '')} {s.get('created_by', '')}".lower()
+            )
+        ]
+
+        st.caption(f"검색 결과: {len(filtered_s)}건 · 왼쪽 '삭제' 체크박스를 선택해 일괄 삭제할 수 있습니다.")
+        if filtered_s:
+            s_editor_rows = build_selectable_rows(filtered_s)
+            s_disabled_cols = [k for k in s_editor_rows[0].keys() if k != "삭제"]
+            edited_s_rows = st.data_editor(
+                s_editor_rows,
+                use_container_width=True,
+                hide_index=True,
+                disabled=s_disabled_cols,
+                column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
+                key="sanction_all_editor",
+            )
+            selected_s_ids = [int(r["id"]) for r in edited_s_rows if r.get("삭제")]
+
+            sb1, sb2 = st.columns([1, 3])
+            if sb1.button(
+                f"선택한 {len(selected_s_ids)}건 일괄 삭제",
+                type="primary",
+                disabled=len(selected_s_ids) == 0,
+                use_container_width=True,
+                key="bulk_del_s_all",
+            ):
+                deleted = delete_sanctions_bulk_in_db(db_url, selected_s_ids)
+                st.success(f"경고/강퇴 {deleted}건을 일괄 삭제했습니다.")
                 st.rerun()
 
+            sb2.download_button(
+                "경고/강퇴 CSV 다운로드",
+                data=rows_to_csv_bytes(filtered_s),
+                file_name="sanctions_all.csv",
+                mime="text/csv",
+            )
+
+            st.markdown("#### ✏️ 경고/강퇴 단건 수정 또는 삭제")
+            s_by_id = {s["id"]: s for s in filtered_s}
+            target_s_id = st.selectbox(
+                "수정/삭제할 기록 선택",
+                options=list(s_by_id.keys()),
+                format_func=lambda rid: (
+                    f"#{rid} | [{s_by_id[rid].get('week_key', '미분류')}] {s_by_id[rid]['user']} | "
+                    f"{s_by_id[rid]['date']} | {s_by_id[rid]['room']} | {s_by_id[rid]['reason']}"
+                ),
+                key="edit_s_select",
+            )
+            cur_s = s_by_id[target_s_id]
+
+            with st.form("edit_s_form"):
+                e1, e2, e3, e4 = st.columns(4)
+                u_week = e1.text_input("주차", value=cur_s.get("week_key", "미분류"))
+                u_cat = e2.text_input("구분", value=cur_s.get("category", "경고/강퇴"))
+                u_user = e3.text_input("사용자", value=cur_s.get("user", ""))
+                u_room = e4.text_input("방", value=cur_s.get("room", ""))
+
+                e5, e6, e7 = st.columns(3)
+                u_date = e5.text_input("조치일", value=cur_s.get("date", ""))
+                u_time = e6.text_input("조치시간", value=cur_s.get("time", ""))
+                u_reason = e7.text_input("사유", value=cur_s.get("reason", ""))
+
+                bc1, bc2 = st.columns(2)
+                save_s = bc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
+                del_s = bc2.form_submit_button("기록 삭제", use_container_width=True)
+
+            if save_s:
+                update_sanction_in_db(db_url, target_s_id, u_week, u_cat, u_user, u_date, u_time, u_room, u_reason)
+                st.success(f"경고/강퇴 #{target_s_id} 수정 완료")
+                st.rerun()
+            if del_s:
+                delete_sanction_in_db(db_url, target_s_id)
+                st.success(f"경고/강퇴 #{target_s_id} 삭제 완료")
+                st.rerun()
+        else:
+            st.info("표시할 경고/강퇴 기록이 없습니다.")
+
     # ==========================================
-    # 탭 4: 보룸 전체 기록
+    # 탭 3: 보룸 기록 입력 (체크박스 방식 단건 입력 + 메모장 붙여넣기)
+    # ==========================================
+    with tab_v_in:
+        st.subheader("✍️ 보룸 기록 입력")
+
+        if is_closed_flag and not has_admin_perm:
+            st.error("마감되어 새로운 기록을 입력할 수 없습니다. MP/MS에게 문의하세요.")
+        else:
+            v_mode = st.radio(
+                "입력 방식 선택",
+                ["항목별 체크박스 입력(단건)", "메모장 일괄 붙여넣기"],
+                horizontal=True,
+                key="v_input_mode",
+            )
+
+            if v_mode == "항목별 체크박스 입력(단건)":
+                st.caption("방을 체크박스로 선택하고 이름, 기간, 종료시간, 진행시간을 입력하세요.")
+                with st.form("manual_voiceroom_form", clear_on_submit=True):
+                    mv1, mv2, mv3 = st.columns(3)
+                    m_v_user = mv1.text_input("이름 입력", placeholder="예: 홍길동")
+                    m_v_period = mv2.text_input("기간(시작일~종료일) 입력", placeholder="예: 26.12.03~26.12.09")
+                    m_v_end = mv3.text_input("종료시간 입력", value=datetime.now().strftime("%H:%M"))
+
+                    st.markdown("**방 선택 (체크박스)**")
+                    v_room_cols = st.columns(len(ROOM_OPTIONS))
+                    v_checked_rooms = []
+                    for idx, r_opt in enumerate(ROOM_OPTIONS):
+                        if v_room_cols[idx].checkbox(r_opt, key=f"v_room_chk_{r_opt}"):
+                            v_checked_rooms.append(r_opt)
+                    custom_v_room = st.text_input("방 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 보룸2")
+
+                    m_v_dur = st.text_input("진행시간(HH:MM:SS) 입력", placeholder="예: 45:20:00")
+
+                    m_v_submit = st.form_submit_button("보룸 단건 저장", type="primary", use_container_width=True)
+
+                if m_v_submit:
+                    if not m_v_user.strip():
+                        st.error("이름을 입력해 주세요.")
+                    else:
+                        final_v_rooms = [r for r in v_checked_rooms if r != "직접입력"]
+                        if "직접입력" in v_checked_rooms and custom_v_room.strip():
+                            final_v_rooms.append(custom_v_room.strip())
+                        v_room_str = ", ".join(final_v_rooms) if final_v_rooms else (custom_v_room.strip() or "(미기재)")
+
+                        end_date_str = m_v_period.split("~")[-1].strip() if "~" in m_v_period else m_v_period.strip()
+                        start_date_str = m_v_period.split("~")[0].strip() if "~" in m_v_period else m_v_period.strip()
+                        start_dt = normalize_short_date(start_date_str)
+                        if re.fullmatch(r"\d{1,2}\.\d{1,2}", end_date_str) and start_dt:
+                            end_date_str = f"{start_dt.strftime('%y')}.{end_date_str}"
+                        end_dt = parse_date_and_time(end_date_str, m_v_end) or parse_date_and_time(start_date_str, m_v_end)
+                        hours = parse_duration_to_hours(m_v_dur)
+                        wk = active_round_label or get_week_key_wed_deadline(end_dt)
+                        raw_line = "/".join(
+                            [x.strip() for x in (m_v_user, v_room_str, m_v_period, m_v_end, m_v_dur) if x.strip()]
+                        )
+                        single_v = [
+                            {
+                                "week_key": wk,
+                                "user": m_v_user.strip(),
+                                "room": v_room_str,
+                                "period": m_v_period.strip(),
+                                "end_time": m_v_end.strip(),
+                                "duration_str": m_v_dur.strip(),
+                                "duration_hours": hours,
+                                "raw": raw_line,
+                            }
+                        ]
+                        save_voicerooms_to_db(db_url, single_v, st.session_state["username"], override_week=active_round_label)
+                        st.success(f"'{m_v_user.strip()}' 보룸 기록 1건을 저장했습니다.")
+                        st.rerun()
+            else:
+                st.caption("형식: 이름/방/시작일~종료일/종료시간/얼마나 했는가 (예: 홍길동/1번방/26.12.03~26.12.09/21:30/45:20:00)")
+                voiceroom_text = st.text_area(
+                    "보룸 메모장 내용 입력",
+                    value=SAMPLE_VOICEROOM_TEXT,
+                    height=240,
+                    key="input_voiceroom_area",
+                )
+                _, parsed_v, unparsed_v = parse_memo_text(voiceroom_text, default_section="voiceroom")
+
+                st.info(f"파싱 미리보기: **보룸 {len(parsed_v)}건** 인식됨 · 미분류 {len(unparsed_v)}줄")
+                if parsed_v:
+                    with st.expander("인식된 보룸 기록 미리보기", expanded=True):
+                        st.dataframe(parsed_v, use_container_width=True, hide_index=True)
+                if unparsed_v:
+                    with st.expander("미분류 줄 확인"):
+                        st.write(unparsed_v)
+
+                if st.button("보룸 기록 DB에 저장", type="primary", key="save_voicerooms_btn"):
+                    if not parsed_v:
+                        st.warning("저장할 유효한 보룸 기록이 없습니다.")
+                    else:
+                        cnt = save_voicerooms_to_db(
+                            db_url, parsed_v, st.session_state["username"], override_week=active_round_label
+                        )
+                        st.success(f"Supabase에 보룸 {cnt}건을 저장했습니다.")
+                        st.rerun()
+
+    # ==========================================
+    # 탭 4: 보룸 전체 기록 (기록 검색 강화)
     # ==========================================
     with tab_v_all:
         st.subheader(f"📁 보룸 전체 기록 ({len(db_voicerooms)}건)")
-        if db_voicerooms:
-            vf1, vf2, vf3, vf4 = st.columns(4)
-            v_weeks = sorted({v.get("week_key", "미분류") for v in db_voicerooms if v.get("week_key")})
-            v_users = sorted({v["user"] for v in db_voicerooms if v.get("user")})
-            v_rooms = sorted({v["room"] for v in db_voicerooms if v.get("room")})
 
-            sel_v_week = vf1.selectbox("주차 필터", ["전체"] + v_weeks, key="filter_v_week")
-            sel_v_user = vf2.selectbox("사용자 필터", ["전체"] + v_users, key="filter_v_user")
-            sel_v_room = vf3.selectbox("방 필터", ["전체"] + v_rooms, key="filter_v_room")
-            sel_v_kw = vf4.text_input("기간/원문 검색", placeholder="예: 12.09, 48:00", key="filter_v_kw")
+        search_v_main = st.text_input(
+            "🔍 보룸 통합 기록 검색 (이름, 방, 기간, 진행시간, 작성자 등)",
+            placeholder="검색어를 입력하세요...",
+            key="search_v_main",
+        )
 
-            filtered_v = [
-                v
-                for v in db_voicerooms
-                if (sel_v_week == "전체" or v.get("week_key") == sel_v_week)
-                and (sel_v_user == "전체" or v.get("user") == sel_v_user)
-                and (sel_v_room == "전체" or v.get("room") == sel_v_room)
-                and (
-                    not sel_v_kw.strip()
-                    or sel_v_kw.strip().lower()
-                    in f"{v.get('user', '')} {v.get('room', '')} {v.get('period', '')} {v.get('duration_str', '')} {v.get('raw', '')}".lower()
-                )
-            ]
+        vf1, vf2, vf3 = st.columns(3)
+        v_weeks = sorted({v.get("week_key", "미분류") for v in db_voicerooms if v.get("week_key")})
+        v_users = sorted({v["user"] for v in db_voicerooms if v.get("user")})
+        v_rooms = sorted({v["room"] for v in db_voicerooms if v.get("room")})
 
-            total_v_hours = round(sum(float(v.get("duration_hours", 0.0)) for v in filtered_v), 2)
-            st.caption(
-                f"조회 결과: {len(filtered_v)}건 (누적 {total_v_hours}시간) · 왼쪽 '삭제' 체크박스를 선택해 일괄 삭제할 수 있습니다."
+        sel_v_week = vf1.selectbox("주차 필터", ["전체"] + v_weeks, key="filter_v_week")
+        sel_v_user = vf2.selectbox("사용자 필터", ["전체"] + v_users, key="filter_v_user")
+        sel_v_room = vf3.selectbox("방 필터", ["전체"] + v_rooms, key="filter_v_room")
+
+        kw_v = search_v_main.strip().lower()
+        filtered_v = [
+            v
+            for v in db_voicerooms
+            if (sel_v_week == "전체" or v.get("week_key") == sel_v_week)
+            and (sel_v_user == "전체" or v.get("user") == sel_v_user)
+            and (sel_v_room == "전체" or v.get("room") == sel_v_room)
+            and (
+                not kw_v
+                or kw_v
+                in f"{v.get('user', '')} {v.get('room', '')} {v.get('period', '')} {v.get('end_time', '')} {v.get('duration_str', '')} {v.get('raw', '')} {v.get('created_by', '')}".lower()
+            )
+        ]
+
+        total_v_hours = round(sum(float(v.get("duration_hours", 0.0)) for v in filtered_v), 2)
+        st.caption(
+            f"검색 결과: {len(filtered_v)}건 (누적 {total_v_hours}시간) · 왼쪽 '삭제' 체크박스를 선택해 일괄 삭제할 수 있습니다."
+        )
+
+        if filtered_v:
+            v_editor_rows = build_selectable_rows(filtered_v)
+            v_disabled_cols = [k for k in v_editor_rows[0].keys() if k != "삭제"]
+            edited_v_rows = st.data_editor(
+                v_editor_rows,
+                use_container_width=True,
+                hide_index=True,
+                disabled=v_disabled_cols,
+                column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
+                key="voiceroom_all_editor",
+            )
+            selected_v_ids = [int(r["id"]) for r in edited_v_rows if r.get("삭제")]
+
+            vb1, vb2 = st.columns([1, 3])
+            if vb1.button(
+                f"선택한 {len(selected_v_ids)}건 일괄 삭제",
+                type="primary",
+                disabled=len(selected_v_ids) == 0,
+                use_container_width=True,
+                key="bulk_del_v_all",
+            ):
+                deleted = delete_voicerooms_bulk_in_db(db_url, selected_v_ids)
+                st.success(f"보룸 {deleted}건을 일괄 삭제했습니다.")
+                st.rerun()
+
+            vb2.download_button(
+                "보룸 CSV 다운로드",
+                data=rows_to_csv_bytes(filtered_v),
+                file_name="voicerooms_all.csv",
+                mime="text/csv",
             )
 
-            if filtered_v:
-                v_editor_rows = build_selectable_rows(filtered_v)
-                v_disabled_cols = [k for k in v_editor_rows[0].keys() if k != "삭제"]
-                edited_v_rows = st.data_editor(
-                    v_editor_rows,
-                    use_container_width=True,
-                    hide_index=True,
-                    disabled=v_disabled_cols,
-                    column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
-                    key="voiceroom_all_editor",
-                )
-                selected_v_ids = [int(r["id"]) for r in edited_v_rows if r.get("삭제")]
+            st.markdown("#### ✏️ 보룸 단건 수정 또는 삭제")
+            v_by_id = {v["id"]: v for v in filtered_v}
+            target_v_id = st.selectbox(
+                "수정/삭제할 기록 선택",
+                options=list(v_by_id.keys()),
+                format_func=lambda rid: (
+                    f"#{rid} | [{v_by_id[rid].get('week_key', '미분류')}] {v_by_id[rid]['user']} | "
+                    f"{v_by_id[rid]['room']} | {v_by_id[rid]['period']} | {v_by_id[rid]['duration_str']}"
+                ),
+                key="edit_v_select",
+            )
+            cur_v = v_by_id[target_v_id]
 
-                vb1, vb2 = st.columns([1, 3])
-                if vb1.button(
-                    f"선택한 {len(selected_v_ids)}건 일괄 삭제",
-                    type="primary",
-                    disabled=len(selected_v_ids) == 0,
-                    use_container_width=True,
-                    key="bulk_del_v_all",
-                ):
-                    deleted = delete_voicerooms_bulk_in_db(db_url, selected_v_ids)
-                    st.success(f"보룸 {deleted}건을 일괄 삭제했습니다.")
-                    st.rerun()
+            with st.form("edit_v_form"):
+                v1, v2, v3 = st.columns(3)
+                v_user = v1.text_input("사용자", value=cur_v.get("user", ""))
+                v_room = v2.text_input("방", value=cur_v.get("room", ""))
+                v_week = v3.text_input("주차", value=cur_v.get("week_key", "미분류"))
 
-                vb2.download_button(
-                    "보룸 CSV 다운로드",
-                    data=rows_to_csv_bytes(filtered_v),
-                    file_name="voicerooms_all.csv",
-                    mime="text/csv",
-                )
+                v4, v5, v6 = st.columns(3)
+                v_period = v4.text_input("기간", value=cur_v.get("period", ""))
+                v_end = v5.text_input("종료시간", value=cur_v.get("end_time", ""))
+                v_dur = v6.text_input("진행시간(HH:MM:SS)", value=cur_v.get("duration_str", ""))
 
-                st.markdown("#### ✏️ 보룸 단건 수정 또는 삭제")
-                v_by_id = {v["id"]: v for v in filtered_v}
-                target_v_id = st.selectbox(
-                    "수정/삭제할 기록 선택",
-                    options=list(v_by_id.keys()),
-                    format_func=lambda rid: (
-                        f"#{rid} | [{v_by_id[rid].get('week_key', '미분류')}] {v_by_id[rid]['user']} | "
-                        f"{v_by_id[rid]['room']} | {v_by_id[rid]['period']} | {v_by_id[rid]['duration_str']}"
-                    ),
-                    key="edit_v_select",
-                )
-                cur_v = v_by_id[target_v_id]
+                vbc1, vbc2 = st.columns(2)
+                save_v = vbc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
+                del_v = vbc2.form_submit_button("기록 삭제", use_container_width=True)
 
-                with st.form("edit_v_form"):
-                    v1, v2, v3 = st.columns(3)
-                    v_user = v1.text_input("사용자", value=cur_v.get("user", ""))
-                    v_room = v2.text_input("방", value=cur_v.get("room", ""))
-                    v_week = v3.text_input("주차", value=cur_v.get("week_key", "미분류"))
-
-                    v4, v5, v6 = st.columns(3)
-                    v_period = v4.text_input("기간", value=cur_v.get("period", ""))
-                    v_end = v5.text_input("종료시간", value=cur_v.get("end_time", ""))
-                    v_dur = v6.text_input("진행시간(HH:MM:SS)", value=cur_v.get("duration_str", ""))
-
-                    vbc1, vbc2 = st.columns(2)
-                    save_v = vbc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
-                    del_v = vbc2.form_submit_button("기록 삭제", use_container_width=True)
-
-                if save_v:
-                    update_voiceroom_in_db(db_url, target_v_id, v_week, v_user, v_room, v_period, v_end, v_dur)
-                    st.success(f"보룸 #{target_v_id} 수정 완료")
-                    st.rerun()
-                if del_v:
-                    delete_voiceroom_in_db(db_url, target_v_id)
-                    st.success(f"보룸 #{target_v_id} 삭제 완료")
-                    st.rerun()
-            else:
-                st.info("필터 조건에 맞는 보룸 기록이 없습니다.")
+            if save_v:
+                update_voiceroom_in_db(db_url, target_v_id, v_week, v_user, v_room, v_period, v_end, v_dur)
+                st.success(f"보룸 #{target_v_id} 수정 완료")
+                st.rerun()
+            if del_v:
+                delete_voiceroom_in_db(db_url, target_v_id)
+                st.success(f"보룸 #{target_v_id} 삭제 완료")
+                st.rerun()
         else:
-            st.info("저장된 보룸 기록이 없습니다.")
+            st.info("표시할 보룸 기록이 없습니다.")
 
     # ==========================================
-    # 탭 5: 통과 여부
+    # 탭 5: 통과 여부 (사용자 검색 추가)
     # ==========================================
     with tab_pass:
         st.subheader("✅ 주차별 세이프 기준 통과 여부 및 가산/감점 집계")
@@ -1283,14 +1562,20 @@ def main():
             m3.metric("⭕ 택1 통과", f"{one_pass_cnt}명")
             m4.metric("❌ 미통과", f"{fail_cnt}명")
 
-            status_filter = st.radio(
+            pf1, pf2 = st.columns([2, 1])
+            status_filter = pf1.radio(
                 "판정 결과 필터",
                 ["전체", "🏆 모두 통과", "⭕ 택1 통과", "❌ 미통과"],
                 horizontal=True,
                 key="pass_status_radio",
             )
+            pass_user_search = pf2.text_input("🔍 사용자 검색", placeholder="이름 입력...", key="pass_user_search")
+
             display_pass_rows = [
-                r for r in pass_rows if status_filter == "전체" or r["종합 판정"] == status_filter
+                r
+                for r in pass_rows
+                if (status_filter == "전체" or r["종합 판정"] == status_filter)
+                and (not pass_user_search.strip() or pass_user_search.strip().lower() in r["사용자"].lower())
             ]
 
             st.dataframe(display_pass_rows, use_container_width=True, hide_index=True)
