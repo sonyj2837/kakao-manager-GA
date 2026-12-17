@@ -1192,15 +1192,8 @@ def render_auth_screen(db_url: str) -> bool:
 # ==========================================
 # 7. 홈 화면 (마감일 카운트다운 KST)
 # ==========================================
-def render_home_view(
-    db_sanctions: List[Dict[str, Any]],
-    db_voicerooms: List[Dict[str, Any]],
-    active_round_label: str,
-    is_closed_flag: bool,
-    has_admin_perm: bool,
-) -> None:
-    st.subheader("🏠 홈 · 마감일 카운트다운 (한국 서울 KST)")
-
+@st.fragment(run_every=1)
+def _render_live_countdown_fragment() -> None:
     next_deadline = get_next_wednesday_22_kst()
     cd = format_countdown_kst(next_deadline)
 
@@ -1208,7 +1201,8 @@ def render_home_view(
         st.markdown("### ⏳ 다음 정기 마감까지 남은 시간 (매주 수요일 22:00 KST)")
         st.caption(
             f"마감 목표 시각(KST): **{next_deadline.strftime('%Y-%m-%d (%a) %H:%M:%S KST')}** · "
-            f"현재 시각: **{now_kst().strftime('%Y-%m-%d %H:%M:%S KST')}**"
+            f"현재 시각: **{now_kst().strftime('%Y-%m-%d %H:%M:%S KST')}** · "
+            f"*(1초 간격 실시간 갱신)*"
         )
 
         c1, c2, c3, c4 = st.columns(4)
@@ -1218,8 +1212,17 @@ def render_home_view(
         c4.metric("남은 초", f"{cd['seconds']:02d}초")
 
         st.progress(max(0.0, min(1.0, 1.0 - (cd["total_seconds"] / (7 * 86400)))))
-        if st.button("🔄 카운트다운 새로고침 (KST)", key="refresh_countdown_btn"):
-            st.rerun()
+
+
+def render_home_view(
+    db_sanctions: List[Dict[str, Any]],
+    db_voicerooms: List[Dict[str, Any]],
+    active_round_label: str,
+    is_closed_flag: bool,
+    has_admin_perm: bool,
+) -> None:
+    st.subheader("🏠 홈 · 마감일 카운트다운 (한국 서울 KST)")
+    _render_live_countdown_fragment()
 
     st.divider()
     s1, s2, s3, s4 = st.columns(4)
@@ -2020,10 +2023,23 @@ def main():
     current_kst = now_kst()
 
     nav_options = ["홈", "관리", "보룸"] + (["어드민"] if has_admin_perm else [])
+    if st.session_state.get("selected_menu") not in nav_options:
+        st.session_state["selected_menu"] = "홈"
+
+    menu_icons = {
+        "홈": "홈",
+        "관리": "관리",
+        "보룸": "보룸",
+        "어드민": "어드민",
+    }
 
     with st.sidebar:
         st.success(f"접속 중: **{st.session_state['user_name']}** ({format_role_badge(current_role)})")
-        st.caption(f"🇰🇷 한국 서울(KST): **{current_kst.strftime('%Y-%m-%d %H:%M:%S')}**")
+        @st.fragment(run_every=1)
+        def _sidebar_kst_clock() -> None:
+            st.caption(f"🇰🇷 한국 서울(KST): **{now_kst().strftime('%Y-%m-%d %H:%M:%S')}**")
+
+        _sidebar_kst_clock()
 
         if st.button("로그아웃", use_container_width=True, key="sidebar_logout_btn"):
             write_login_log(
@@ -2034,16 +2050,24 @@ def main():
                 "로그아웃",
                 "KST 로그아웃",
             )
-            for key in ("authenticated", "username", "user_name", "role"):
+            for key in ("authenticated", "username", "user_name", "role", "selected_menu"):
                 st.session_state.pop(key, None)
             st.rerun()
 
         st.divider()
-        selected_menu = st.radio(
-            "📌 메뉴 이동",
-            nav_options,
-            key="sidebar_nav_menu",
-        )
+        st.markdown("**메뉴**")
+        for m_opt in nav_options:
+            is_cur = st.session_state.get("selected_menu") == m_opt
+            if st.button(
+                menu_icons.get(m_opt, m_opt),
+                use_container_width=True,
+                type="primary" if is_cur else "secondary",
+                key=f"sidebar_nav_btn_{m_opt}",
+            ):
+                st.session_state["selected_menu"] = m_opt
+                st.rerun()
+
+        selected_menu = st.session_state.get("selected_menu", "홈")
 
         if has_admin_perm:
             pending_cnt = sum(1 for u in list_users_in_db(db_url) if not u.get("is_approved", True))
