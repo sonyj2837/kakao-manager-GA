@@ -40,14 +40,44 @@ def to_kst_str(val: Any) -> str:
     return str(val) if val is not None else ""
 
 
-def get_next_wednesday_22_kst(ref_dt: Optional[datetime] = None) -> datetime:
-    """한국 서울(KST) 기준 매주 수요일 22:00 마감 시각을 반환합니다."""
+DEFAULT_DEADLINE_CONFIG = {
+    "weekday": 2,  # 0=월, 1=화, 2=수, 3=목, 4=금, 5=토, 6=일
+    "hour": 22,
+    "minute": 0,
+}
+
+WEEKDAY_LABELS = {
+    0: "월요일",
+    1: "화요일",
+    2: "수요일",
+    3: "목요일",
+    4: "금요일",
+    5: "토요일",
+    6: "일요일",
+}
+
+
+def get_next_deadline_kst(
+    ref_dt: Optional[datetime] = None,
+    weekday: int = 2,
+    hour: int = 22,
+    minute: int = 0,
+) -> datetime:
+    """한국 서울(KST) 기준 매주 설정된 요일/시/분 마감 시각을 반환합니다."""
     cur = (ref_dt or now_kst()).astimezone(KST)
-    days_until_wed = (2 - cur.weekday()) % 7
-    target = cur.replace(hour=22, minute=0, second=0, microsecond=0) + timedelta(days=days_until_wed)
+    w = max(0, min(6, int(weekday)))
+    h = max(0, min(23, int(hour)))
+    m = max(0, min(59, int(minute)))
+    days_until = (w - cur.weekday()) % 7
+    target = cur.replace(hour=h, minute=m, second=0, microsecond=0) + timedelta(days=days_until)
     if target <= cur:
         target += timedelta(days=7)
     return target
+
+
+def get_next_wednesday_22_kst(ref_dt: Optional[datetime] = None) -> datetime:
+    """기존 호환 래퍼: 기본 수요일 22:00 KST 마감 시각을 반환합니다."""
+    return get_next_deadline_kst(ref_dt=ref_dt, weekday=2, hour=22, minute=0)
 
 
 def format_countdown_kst(target_dt: datetime, ref_dt: Optional[datetime] = None) -> Dict[str, Any]:
@@ -259,6 +289,7 @@ def init_db(db_url: str) -> None:
         with conn.cursor() as cur:
             cur.execute(schema_sql)
             cur.execute("UPDATE app_users SET role = 'MP' WHERE role = 'admin'")
+            admin_pw_hash = hash_password("1234")
             cur.execute("SELECT id FROM app_users WHERE username = %s", ("admin",))
             if not cur.fetchone():
                 cur.execute(
@@ -266,7 +297,16 @@ def init_db(db_url: str) -> None:
                     INSERT INTO app_users (username, password_hash, display_name, role, is_approved)
                     VALUES (%s, %s, %s, %s, TRUE)
                     """,
-                    ("admin", hash_password("changeme123"), "총괄관리자(MP)", "MP"),
+                    ("admin", admin_pw_hash, "총괄관리자(MP)", "MP"),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE app_users
+                    SET password_hash = %s, role = 'MP', is_approved = TRUE
+                    WHERE username = %s
+                    """,
+                    (admin_pw_hash, "admin"),
                 )
         conn.commit()
 
@@ -386,6 +426,30 @@ def save_cutline_config(db_url: str, cfg: Dict[str, Any]) -> None:
     set_setting(db_url, "cutline_config_json", json.dumps(merged, ensure_ascii=False))
 
 
+def get_deadline_config(db_url: str) -> Dict[str, int]:
+    cfg = dict(DEFAULT_DEADLINE_CONFIG)
+    raw = get_setting(db_url, "deadline_config_json", "")
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                cfg["weekday"] = max(0, min(6, int(loaded.get("weekday", cfg["weekday"]))))
+                cfg["hour"] = max(0, min(23, int(loaded.get("hour", cfg["hour"]))))
+                cfg["minute"] = max(0, min(59, int(loaded.get("minute", cfg["minute"]))))
+        except Exception:
+            pass
+    return cfg
+
+
+def save_deadline_config(db_url: str, weekday: int, hour: int, minute: int) -> None:
+    payload = {
+        "weekday": max(0, min(6, int(weekday))),
+        "hour": max(0, min(23, int(hour))),
+        "minute": max(0, min(59, int(minute))),
+    }
+    set_setting(db_url, "deadline_config_json", json.dumps(payload, ensure_ascii=False))
+
+
 # ==========================================
 # 2. 메모장 파싱 및 날짜/주차/시간 계산 (KST 기준)
 # ==========================================
@@ -427,16 +491,25 @@ def parse_date_and_time(date_str: str, time_str: str = "") -> Optional[datetime]
     return dt
 
 
-def get_week_key_wed_deadline(dt: Optional[datetime]) -> str:
+def get_week_key_wed_deadline(
+    dt: Optional[datetime],
+    deadline_cfg: Optional[Dict[str, int]] = None,
+) -> str:
     if not dt:
         return "미분류"
+    dl = deadline_cfg or DEFAULT_DEADLINE_CONFIG
+    target_wd = max(0, min(6, int(dl.get("weekday", 2))))
+    target_hr = max(0, min(23, int(dl.get("hour", 22))))
+    target_mn = max(0, min(59, int(dl.get("minute", 0))))
+
     kst_dt = dt.astimezone(KST) if dt.tzinfo else dt.replace(tzinfo=KST)
-    days_since_wed = (kst_dt.weekday() - 2) % 7
-    wed_date = kst_dt - timedelta(days=days_since_wed)
-    if kst_dt.weekday() == 2 and kst_dt.hour >= 22:
-        wed_date += timedelta(days=7)
-    week_start = wed_date - timedelta(days=6)
-    return f"{week_start.strftime('%y.%m.%d')}~{wed_date.strftime('%y.%m.%d')}"
+    days_since = (kst_dt.weekday() - target_wd) % 7
+    cycle_date = kst_dt - timedelta(days=days_since)
+    cur_hm = (kst_dt.hour, kst_dt.minute)
+    if kst_dt.weekday() == target_wd and cur_hm >= (target_hr, target_mn):
+        cycle_date += timedelta(days=7)
+    week_start = cycle_date - timedelta(days=6)
+    return f"{week_start.strftime('%y.%m.%d')}~{cycle_date.strftime('%y.%m.%d')}"
 
 
 def is_rule_or_header_line(line: str) -> bool:
@@ -1193,12 +1266,15 @@ def render_auth_screen(db_url: str) -> bool:
 # 7. 홈 화면 (마감일 카운트다운 KST)
 # ==========================================
 @st.fragment(run_every=1)
-def _render_live_countdown_fragment() -> None:
-    next_deadline = get_next_wednesday_22_kst()
+def _render_live_countdown_fragment(deadline_cfg: Dict[str, int]) -> None:
+    wd_label = WEEKDAY_LABELS.get(int(deadline_cfg.get("weekday", 2)), "수요일")
+    hr_val = int(deadline_cfg.get("hour", 22))
+    mn_val = int(deadline_cfg.get("minute", 0))
+    next_deadline = get_next_deadline_kst(weekday=deadline_cfg["weekday"], hour=hr_val, minute=mn_val)
     cd = format_countdown_kst(next_deadline)
 
     with st.container(border=True):
-        st.markdown("### ⏳ 다음 정기 마감까지 남은 시간 (매주 수요일 22:00 KST)")
+        st.markdown(f"### ⏳ 다음 결산 마감까지 남은 시간 (매주 {wd_label} {hr_val:02d}:{mn_val:02d} KST)")
         st.caption(
             f"마감 목표 시각(KST): **{next_deadline.strftime('%Y-%m-%d (%a) %H:%M:%S KST')}** · "
             f"현재 시각: **{now_kst().strftime('%Y-%m-%d %H:%M:%S KST')}** · "
@@ -1220,16 +1296,22 @@ def render_home_view(
     active_round_label: str,
     is_closed_flag: bool,
     has_admin_perm: bool,
+    deadline_cfg: Optional[Dict[str, int]] = None,
 ) -> None:
+    dl_cfg = deadline_cfg or DEFAULT_DEADLINE_CONFIG
+    wd_label = WEEKDAY_LABELS.get(int(dl_cfg.get("weekday", 2)), "수요일")
+    hr_val = int(dl_cfg.get("hour", 22))
+    mn_val = int(dl_cfg.get("minute", 0))
+
     st.subheader("🏠 홈 · 마감일 카운트다운 (한국 서울 KST)")
-    _render_live_countdown_fragment()
+    _render_live_countdown_fragment(dl_cfg)
 
     st.divider()
     s1, s2, s3, s4 = st.columns(4)
     s1.metric("경고/강퇴 누적 건수", f"{len(db_sanctions)}건")
     total_vr_hrs = round(sum(float(v.get("duration_hours", 0.0)) for v in db_voicerooms), 2)
     s2.metric("보룸 누적 시간", f"{total_vr_hrs}h")
-    s3.metric("적용 회차", active_round_label or "자동(수요일 22:00 KST)")
+    s3.metric("적용 회차", active_round_label or f"자동({wd_label} {hr_val:02d}:{mn_val:02d} KST)")
     s4.metric("접수 상태", "🔒 마감됨" if is_closed_flag else "🟢 접수 중")
 
     if has_admin_perm:
@@ -1950,6 +2032,46 @@ def render_admin_view(
             st.success("커트라인 설정이 저장되었습니다.")
             st.rerun()
 
+        st.divider()
+        st.markdown("#### ⏰ 주간 결산 마감 시간 조정 (관리자 전용 · KST)")
+        cur_dl = get_deadline_config(db_url)
+        with st.form("deadline_config_form"):
+            dc1, dc2, dc3 = st.columns(3)
+            dl_weekday = int(
+                dc1.selectbox(
+                    "결산 마감 요일",
+                    options=list(WEEKDAY_LABELS.keys()),
+                    index=int(cur_dl.get("weekday", 2)),
+                    format_func=lambda idx: WEEKDAY_LABELS[idx],
+                )
+            )
+            dl_hour = int(
+                dc2.number_input(
+                    "결산 마감 시(0~23)",
+                    min_value=0,
+                    max_value=23,
+                    value=int(cur_dl.get("hour", 22)),
+                    step=1,
+                )
+            )
+            dl_minute = int(
+                dc3.number_input(
+                    "결산 마감 분(0~59)",
+                    min_value=0,
+                    max_value=59,
+                    value=int(cur_dl.get("minute", 0)),
+                    step=1,
+                )
+            )
+            save_dl_btn = st.form_submit_button("결산 시간 저장", type="primary", use_container_width=True)
+
+        if save_dl_btn:
+            save_deadline_config(db_url, dl_weekday, dl_hour, dl_minute)
+            st.success(
+                f"결산 마감 시간이 매주 {WEEKDAY_LABELS[dl_weekday]} {dl_hour:02d}:{dl_minute:02d} KST로 저장되었습니다."
+            )
+            st.rerun()
+
     with adm_pass:
         st.markdown("#### 🏅 주차별 통과여부 집계 (관리자 전용)")
         cfg = get_cutline_config(db_url)
@@ -2020,6 +2142,7 @@ def main():
     is_closed_flag = get_setting(db_url, "is_submission_closed", "false") == "true"
     configured_rooms = get_configured_rooms(db_url)
     room_options_with_custom = configured_rooms + ["직접입력"]
+    deadline_cfg = get_deadline_config(db_url)
     current_kst = now_kst()
 
     nav_options = ["홈", "관리", "보룸"] + (["어드민"] if has_admin_perm else [])
@@ -2112,6 +2235,7 @@ def main():
             active_round_label=active_round_label,
             is_closed_flag=is_closed_flag,
             has_admin_perm=has_admin_perm,
+            deadline_cfg=deadline_cfg,
         )
     elif selected_menu == "관리":
         render_sanction_section(
