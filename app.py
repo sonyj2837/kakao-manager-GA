@@ -1511,7 +1511,8 @@ def render_sanction_section(
                 st.caption("형식: 이름/조치일/조치시간/방/사유")
                 sanction_text = st.text_area(
                     "경고/강퇴 메모장 내용 입력",
-                    value=SAMPLE_SANCTION_TEXT,
+                    value="",
+                    placeholder="이름/조치일/조치시간/방/사유",
                     height=220,
                     key="input_sanction_area",
                 )
@@ -1748,7 +1749,8 @@ def render_voiceroom_section(
                 st.caption("형식: 이름/방/시작일~종료일/종료시간/얼마나 했는가")
                 voiceroom_text = st.text_area(
                     "보룸 메모장 내용 입력",
-                    value=SAMPLE_VOICEROOM_TEXT,
+                    value="",
+                    placeholder="이름/방/시작일~종료일/종료시간/얼마나 했는가",
                     height=220,
                     key="input_voiceroom_area",
                 )
