@@ -150,82 +150,146 @@ SANCTION_REASON_OPTIONS = ["내풀", "도배", "시비", "욕설", "규칙위반
 
 ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
     "소통방": [
-        ("삭메 - 경2", "경2"),
-        ("보룸 무단 입장 - 경3", "경3"),
-        ("도배 [가벼운 정도] - 경5", "경5"),
-        ("도배 [심한 정도] - 영구강퇴", "영구강퇴"),
-        ("들낙 - 회당 경5", "경5"),
-        ("소리나는 이모티콘 - 경2", "경2"),
-        ("유해하거나 위협을 주는 미디어물 - 경5", "경5"),
-        ("유해하거나 위협을 주는 미디어물 [매우 심한] - 영구강퇴", "영구강퇴"),
-        ("구걸 - 경7", "경7"),
-        ("클랜홍보/방홍보/타홍보 - 영구강퇴", "영구강퇴"),
-        ("반말 - 경4", "경4"),
-        ("욕설 - 경2", "경2"),
-        ("잡담 - 경3", "경3"),
-        ("일베,정치,섹드립 [가벼운 정도] - 경3", "경3"),
-        ("일베,정치,섹드립 [심한 정도] - 경10", "경10"),
-        ("의미없는 투표 - 경5", "경5"),
-        ("미옾프 시간초과 - 강퇴", "강퇴"),
-        ("중복닉, 금지닉 (.) - 강퇴", "강퇴"),
-        ("거래글 - 경10", "경10"),
-        ("오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
-        ("타팀/타덱 비하 및 FA 이적설 확정 발언", "경고/조치"),
-        ("무지성 비틱", "강퇴"),
-        ("분탕", "즉시강퇴"),
-        ("사칭 (닉네임/프로필)", "경고/강퇴"),
-        ("허위사실 유포", "경고/강퇴"),
-        ("관리자 지도 불응 / 카카오 정책 위반", "조치"),
+        ("0. 오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
+        ("1. 공지사항 미숙지 책임", "본인책임"),
+        ("2. 컴프야/야구/스포츠 외 잡담 금지", "경3"),
+        ("3. 타인/타팀/타덱 비하 금지", "경고/강퇴"),
+        ("3-1. FA/이적설 확정 발언 금지", "경고/조치"),
+        ("4. 거래 관련 얘기(시측/사기 등) 타방 유도", "조치"),
+        ("5. 무지성 비틱", "강퇴"),
+        ("6. 분탕", "즉시강퇴"),
+        ("7. 욕설/비방/도배/분쟁 유발", "경고/강퇴"),
+        ("7-1. 장문도배/임티도배/단타도배", "경5/영구강퇴"),
+        ("7-2. 타 선수/팀/특정 인물 비하", "경고/강퇴"),
+        ("7-3. 세이프봇 우회 욕설/불쾌 발언 (샤갈 등)", "제한"),
+        ("7-4. 일베드립/섹드립/정치드립/패드립", "경3/경10/영구강퇴"),
+        ("8. 타인 닉네임/프로필 사칭", "경고/강퇴"),
+        ("9. 들낙 제한 (내풀 미요청)", "회당 경5"),
+        ("10. 허위사실 유포/타회원 피해", "경고/강퇴"),
+        ("11. 계정 구걸", "경7"),
+        ("12. 방홍/틱라/클럽 등 홍보 금지", "영구강퇴"),
+        ("13. 소리나는 이모티콘/비정상 멀티미디어", "경2/경5/영구강퇴"),
+        ("14. 동일/흔한 닉네임 (.) 금지", "강퇴"),
+        ("15. 비인가 투표/미니게임/폭죽 금지", "경5/경3"),
+        ("16. 보이스룸 무단 개설/출입", "경3"),
+        ("17. 무단 삭메 (가리기 미요청)", "경2"),
+        ("18. 반모/음슴체/혼잣말 오해 유발", "경4"),
+        ("19. 관리자 안내 정당한 사유 없이 불응", "이용제한"),
+        ("20. 반복 규칙 위반", "무경고강퇴"),
+        ("21. 운영 상황 규칙 추가/변경 미확인", "조치"),
+        ("22. 변경 공지 미확인", "조치"),
+        ("23. 관리자 안내 협조 불응", "조치"),
+        ("24. 관리자 지도 불응", "조치"),
+        ("25. 카카오 운영정책 위반", "조치"),
+        ("삭메", "경2"),
+        ("보룸 무단 입장", "경3"),
+        ("도배 [가벼운 정도]", "경5"),
+        ("도배 [심한 정도]", "영구강퇴"),
+        ("들낙", "회당 경5"),
+        ("소리나는 이모티콘", "경2"),
+        ("유해하거나 위협을 주는 미디어물", "경5"),
+        ("유해하거나 위협을 주는 미디어물 [매우 심한]", "영구강퇴"),
+        ("구걸", "경7"),
+        ("클랜홍보/방홍보/타홍보", "영구강퇴"),
+        ("반말", "경4"),
+        ("욕설", "경2"),
+        ("잡담", "경3"),
+        ("일베,정치,섹드립 [가벼운 정도]", "경3"),
+        ("일베,정치,섹드립 [심한 정도]", "경10"),
+        ("의미없는 투표", "경5"),
+        ("미옾프 시간초과", "강퇴"),
+        ("중복닉, 금지닉 (.)", "강퇴"),
+        ("거래글", "경10"),
+        ("영구추방 (경고 10)", "영구추방"),
     ],
     "거래방1": [
-        ("삭메 - 경2", "경2"),
-        ("보룸 무단 입장 - 경3", "경3"),
-        ("도배 [가벼운 정도] - 경5", "경5"),
-        ("도배 [심한 정도] - 영구강퇴", "영구강퇴"),
-        ("들낙 - 회당 경4", "경4"),
-        ("소리나는 이모티콘 - 경2", "경2"),
-        ("유해하거나 위협을 주는 미디어물 - 경5", "경5"),
-        ("유해하거나 위협을 주는 미디어물 [매우 심한] - 영구강퇴", "영구강퇴"),
-        ("구걸 - 경7", "경7"),
-        ("클랜홍보/방홍보/타홍보 - 영구강퇴", "영구강퇴"),
-        ("보이스룸 무단 출입 - 경3", "경3"),
-        ("반말 - 경4", "경4"),
-        ("욕설 - 경2", "경2"),
-        ("일베,정치,섹드립 [가벼운 정도] - 경3", "경3"),
-        ("일베,정치,섹드립 [심한 정도] - 영구강퇴", "영구강퇴"),
-        ("의미없는 투표 - 경5", "경5"),
-        ("폭죽 - 경3", "경3"),
-        ("미니게임 - 경3", "경3"),
-        ("미옾프 시간초과 - 강퇴", "강퇴"),
-        ("중복닉, 금지닉 (.) - 강퇴", "강퇴"),
-        ("사기 - 영구강퇴", "영구강퇴"),
-        ("회수/중개회피/중개사칭/덱사칭/갠올려치기 - 영구강퇴", "영구강퇴"),
-        ("거래쿨타임 3분 미준수 - 경2", "경2"),
-        ("가격미기재 - 경2", "경2"),
-        ("나눔받은덱 되팔이 - 영구강퇴", "영구강퇴"),
-        ("관리자 이외 중개 - 영구강퇴", "영구강퇴"),
-        ("관리자재량 - 경1~경10", "경1~경10"),
-        ("오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
-        ("타인/프로필 사칭", "경고/강퇴"),
-        ("허위사실 유포", "경고/강퇴"),
-        ("갠톡 폭언/가격올려치기/회수", "제재"),
-        ("개인정보 불법 공유", "제재"),
-        ("관리자 지도 불응", "제재"),
+        ("0. 오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
+        ("1. 공지사항 미숙지 책임", "본인책임"),
+        ("2. 사칭/중개사기 주의 미확인", "본인책임"),
+        ("3. 중개인 신원 미확인", "본인책임"),
+        ("4. 거래 이력/신뢰도 미확인", "본인책임"),
+        ("5. 거래 내용 미확인 분쟁", "조치"),
+        ("6. 사기 의심/피해 미신고", "조치"),
+        ("7. 욕설/비방/도배/분쟁 유발", "경고/강퇴"),
+        ("7-1. 장문도배/임티도배/단타도배", "경5/영구강퇴"),
+        ("7-2. 타 선수/팀/특정 인물 비하", "경고/강퇴"),
+        ("7-3. 세이프봇 우회 욕설/불쾌 발언 (샤갈 등)", "제한"),
+        ("7-4. 일베드립/섹드립/정치드립/패드립", "경3/영구강퇴"),
+        ("8. 타인 닉네임/프로필 사칭", "경고/강퇴"),
+        ("9. 허위사실 유포/타회원 피해", "경고/강퇴"),
+        ("10. 거래 과정 비매너", "제재"),
+        ("10-1. 갠톡 폭언/가격올려치기/회수", "영구강퇴/제재"),
+        ("11. 거래 무관 홍보/도배성 게시물", "영구강퇴"),
+        ("12. 판매/구매 가격 미기재", "경2"),
+        ("13. 사기 추적 명목 개인정보 불법 공유", "불법/제재"),
+        ("14. 계정 구걸", "경7"),
+        ("15. 거래글 쿨타임 3분 미준수", "경2"),
+        ("16. 되팔이 규정 위반", "제재"),
+        ("16-1. 이벤트/나눔 덱 되팔이", "영구강퇴"),
+        ("17. 소리나는 이모티콘/비정상 멀티미디어", "경2/경5/영구강퇴"),
+        ("18. 동일/흔한 닉네임 (.) 금지", "강퇴"),
+        ("19. 비인가 투표/미니게임/폭죽 금지", "경5/경3"),
+        ("20. 보이스룸 무단 개설/출입", "경3"),
+        ("21. 무단 삭메 (가리기 미요청)", "경2"),
+        ("22. 들낙 제한 (내풀 미요청)", "회당 경4"),
+        ("23. 관리자 안내 불응", "이용제한"),
+        ("24. 상호 반말 제한", "경4"),
+        ("25. 운영 상황 규칙 추가/변경 미확인", "조치"),
+        ("26. 변경 공지 미확인", "조치"),
+        ("27. 관리자 안내 협조 불응", "조치"),
+        ("28. 관리자 외 중개 행위", "영구강퇴"),
+        ("삭메", "경2"),
+        ("보룸 무단 입장", "경3"),
+        ("도배 [가벼운 정도]", "경5"),
+        ("도배 [심한 정도]", "영구강퇴"),
+        ("들낙", "회당 경4"),
+        ("소리나는 이모티콘", "경2"),
+        ("유해하거나 위협을 주는 미디어물", "경5"),
+        ("유해하거나 위협을 주는 미디어물 [매우 심한]", "영구강퇴"),
+        ("구걸", "경7"),
+        ("클랜홍보/방홍보/타홍보", "영구강퇴"),
+        ("보이스룸 무단 출입", "경3"),
+        ("반말", "경4"),
+        ("욕설", "경2"),
+        ("일베,정치,섹드립 [가벼운 정도]", "경3"),
+        ("일베,정치,섹드립 [심한 정도]", "영구강퇴"),
+        ("의미없는 투표", "경5"),
+        ("폭죽", "경3"),
+        ("미니게임", "경3"),
+        ("미옾프 시간초과", "강퇴"),
+        ("중복닉, 금지닉 (.)", "강퇴"),
+        ("사기", "영구강퇴"),
+        ("회수/중개회피/중개사칭/덱사칭/갠올려치기", "영구강퇴"),
+        ("거래쿨타임 3분 미준수", "경2"),
+        ("가격미기재", "경2"),
+        ("나눔받은덱 되팔이", "영구강퇴"),
+        ("관리자 이외 중개", "영구강퇴"),
+        ("관리자재량", "경1~경10"),
+        ("영구추방 (경고 10)", "영구추방"),
     ],
     "거래방2": [
-        ("오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
+        ("0. 오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
+        ("1. 공지사항 미숙지 책임", "본인책임"),
+        ("2. 사칭/중개사기 주의 미확인", "본인책임"),
+        ("3. 중개인 신원 미확인", "본인책임"),
+        ("4. 거래 이력/신뢰도 미확인", "본인책임"),
+        ("5. 거래 내용 미확인 분쟁", "조치"),
+        ("6. 사기 의심/피해 미신고", "조치"),
+        ("7. 욕설/비방/도배/분쟁 유발", "경고/강퇴"),
+        ("8. 타인 닉네임/프로필 사칭", "경고/강퇴"),
+        ("9. 허위사실 유포/타회원 피해", "경고/강퇴"),
+        ("10. 거래 과정 고의 피해/비매너", "제재"),
+        ("11. 거래 무관 홍보/도배성 게시물", "제재"),
+        ("12. 관리자 안내 불응", "이용제한"),
+        ("13. 반복 규칙 위반", "무경고강퇴"),
+        ("14. 운영 상황 규칙 추가/변경 미확인", "조치"),
+        ("15. 변경 공지 미확인", "조치"),
+        ("16. 관리자 안내 협조 불응", "조치"),
         ("사칭·중개사기 의심", "강퇴"),
-        ("욕설/비방/도배/분쟁 유발", "경고/강퇴"),
-        ("허위사실 유포", "경고/강퇴"),
         ("고의적 피해 유발 (거래 비매너)", "제재"),
-        ("무관 홍보/도배성 게시물", "제재"),
-        ("관리자 안내 불응", "제재"),
-        ("반복 규칙 위반", "무경고강퇴"),
-        ("공지 미확인/협조 불응", "제재"),
         ("영구추방 (경고 10)", "영구추방"),
     ],
 }
-
 
 def get_reasons_for_selected_rooms(selected_rooms: List[str]) -> List[str]:
     joined = " ".join(selected_rooms)
@@ -309,19 +373,69 @@ def get_db_url() -> str:
     return str(st.session_state.get("runtime_db_url", "")).strip()
 
 
+
+@st.cache_resource
+def _get_db_pool(db_url: str):
+    try:
+        from psycopg2.pool import ThreadedConnectionPool
+        return ThreadedConnectionPool(minconn=1, maxconn=6, dsn=db_url)
+    except Exception:
+        return None
+
+
+def _invalidate_read_caches() -> None:
+    try:
+        load_logs_cached.clear()
+    except Exception:
+        pass
+    try:
+        get_pending_user_count_cached.clear()
+    except Exception:
+        pass
+    try:
+        get_setting_cached.clear()
+    except Exception:
+        pass
+
 @contextmanager
 def get_conn(db_url: str):
-    conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
+    pool = _get_db_pool(db_url)
+    conn = None
+    from_pool = False
+    if pool is not None:
+        try:
+            conn = pool.getconn()
+            conn.cursor_factory = RealDictCursor
+            from_pool = True
+        except Exception:
+            conn = None
+    if conn is None:
+        conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
     conn.autocommit = False
     try:
         with conn.cursor() as cur:
             cur.execute("SET TIME ZONE 'Asia/Seoul';")
         yield conn
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
-        conn.close()
+        if from_pool and pool is not None:
+            try:
+                pool.putconn(conn)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def is_mp_role(role: str) -> bool:
@@ -392,6 +506,20 @@ def init_db(db_url: str) -> None:
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
+
+    CREATE TABLE IF NOT EXISTS warning_transfers (
+        id SERIAL PRIMARY KEY,
+        week_key TEXT NOT NULL DEFAULT '미분류',
+        from_user TEXT NOT NULL,
+        to_user TEXT NOT NULL,
+        room_name TEXT NOT NULL DEFAULT '',
+        warning_count INTEGER NOT NULL DEFAULT 1,
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '완료',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
     CREATE TABLE IF NOT EXISTS login_logs (
         id SERIAL PRIMARY KEY,
         username TEXT NOT NULL,
@@ -426,6 +554,7 @@ def init_db(db_url: str) -> None:
                     (admin_pw_hash, "admin"),
                 )
         conn.commit()
+    _invalidate_read_caches()
 
 
 def write_login_log(
@@ -499,6 +628,7 @@ def set_setting(db_url: str, key: str, value: str) -> None:
                 (key, value),
             )
         conn.commit()
+    _invalidate_read_caches()
 
 
 def get_configured_rooms(db_url: str) -> List[str]:
@@ -814,6 +944,7 @@ def save_sanctions_to_db(db_url: str, sanctions: List[Dict[str, str]], created_b
                 )
                 inserted += 1
         conn.commit()
+    _invalidate_read_caches()
     return inserted
 
 
@@ -843,6 +974,7 @@ def save_voicerooms_to_db(db_url: str, voicerooms: List[Dict[str, Any]], created
                 )
                 inserted += 1
         conn.commit()
+    _invalidate_read_caches()
     return inserted
 
 
@@ -928,6 +1060,7 @@ def update_sanction_in_db(
                 ),
             )
         conn.commit()
+    _invalidate_read_caches()
 
 
 def delete_sanction_in_db(db_url: str, record_id: int) -> None:
@@ -935,6 +1068,7 @@ def delete_sanction_in_db(db_url: str, record_id: int) -> None:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM sanction_logs WHERE id = %s", (record_id,))
         conn.commit()
+    _invalidate_read_caches()
 
 
 def delete_sanctions_bulk_in_db(db_url: str, record_ids: List[int]) -> int:
@@ -945,6 +1079,7 @@ def delete_sanctions_bulk_in_db(db_url: str, record_ids: List[int]) -> int:
             cur.execute("DELETE FROM sanction_logs WHERE id = ANY(%s)", (record_ids,))
             deleted = cur.rowcount
         conn.commit()
+    _invalidate_read_caches()
     return deleted
 
 
@@ -988,6 +1123,7 @@ def update_voiceroom_in_db(
                 ),
             )
         conn.commit()
+    _invalidate_read_caches()
 
 
 def delete_voiceroom_in_db(db_url: str, record_id: int) -> None:
@@ -995,6 +1131,7 @@ def delete_voiceroom_in_db(db_url: str, record_id: int) -> None:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM voiceroom_logs WHERE id = %s", (record_id,))
         conn.commit()
+    _invalidate_read_caches()
 
 
 def delete_voicerooms_bulk_in_db(db_url: str, record_ids: List[int]) -> int:
@@ -1005,7 +1142,115 @@ def delete_voicerooms_bulk_in_db(db_url: str, record_ids: List[int]) -> int:
             cur.execute("DELETE FROM voiceroom_logs WHERE id = ANY(%s)", (record_ids,))
             deleted = cur.rowcount
         conn.commit()
+    _invalidate_read_caches()
     return deleted
+
+
+
+def transfer_warning_in_db(
+    db_url: str,
+    from_user: str,
+    to_user: str,
+    room_name: str,
+    warning_count: int,
+    reason: str,
+    week_key: str,
+    created_by: str,
+    move_logs: bool = True,
+) -> Tuple[int, int]:
+    from_u = from_user.strip()
+    to_u = to_user.strip()
+    cnt = max(1, int(warning_count))
+    moved = 0
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            if move_logs:
+                if room_name and room_name != "전체":
+                    cur.execute(
+                        """
+                        SELECT id FROM sanction_logs
+                        WHERE user_name = %s AND room_name = %s
+                        ORDER BY id DESC
+                        LIMIT %s
+                        """,
+                        (from_u, room_name, cnt),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id FROM sanction_logs
+                        WHERE user_name = %s
+                        ORDER BY id DESC
+                        LIMIT %s
+                        """,
+                        (from_u, cnt),
+                    )
+                rows = cur.fetchall()
+                ids = [r["id"] for r in rows]
+                if ids:
+                    cur.execute(
+                        """
+                        UPDATE sanction_logs
+                        SET user_name = %s,
+                            reason = CASE
+                                WHEN reason = '' THEN %s
+                                ELSE reason || ' [경고양도: ' || %s || '->' || %s || ']'
+                            END
+                        WHERE id = ANY(%s)
+                        """,
+                        (to_u, f"경고양도({from_u}->{to_u})", from_u, to_u, ids),
+                    )
+                    moved = cur.rowcount
+
+            cur.execute(
+                """
+                INSERT INTO warning_transfers
+                    (week_key, from_user, to_user, room_name, warning_count, reason, status, created_by)
+                VALUES (%s, %s, %s, %s, %s, %s, '완료', %s)
+                RETURNING id
+                """,
+                (
+                    week_key.strip() or "미분류",
+                    from_u,
+                    to_u,
+                    room_name.strip(),
+                    cnt,
+                    reason.strip(),
+                    created_by,
+                ),
+            )
+            transfer_id = cur.fetchone()["id"]
+        conn.commit()
+    _invalidate_read_caches()
+    return transfer_id, moved
+
+
+def list_warning_transfers_in_db(db_url: str, limit: int = 200) -> List[Dict[str, Any]]:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, week_key, from_user, to_user, room_name, warning_count, reason, status, created_by, created_at
+                FROM warning_transfers
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = []
+            for r in cur.fetchall():
+                item = dict(r)
+                item["created_at"] = to_kst_str(item.get("created_at"))
+                rows.append(item)
+            return rows
+
+
+def delete_warning_transfer_in_db(db_url: str, transfer_id: int) -> None:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM warning_transfers WHERE id = %s", (transfer_id,))
+        conn.commit()
+    _invalidate_read_caches()
 
 
 def clear_all_logs_in_db(db_url: str) -> None:
@@ -1013,6 +1258,7 @@ def clear_all_logs_in_db(db_url: str) -> None:
         with conn.cursor() as cur:
             cur.execute("TRUNCATE TABLE sanction_logs, voiceroom_logs RESTART IDENTITY;")
         conn.commit()
+    _invalidate_read_caches()
 
 
 def register_user_in_db(
@@ -1049,6 +1295,7 @@ def register_user_in_db(
                 (username, hash_password(password), display_name, role, is_approved),
             )
         conn.commit()
+    _invalidate_read_caches()
 
     if is_approved:
         return True, f"계정 '{username}' ({format_role_badge(role)})이 생성되었습니다."
@@ -1086,6 +1333,7 @@ def set_user_approval_in_db(db_url: str, user_id: int, approve: bool, appointed_
             else:
                 cur.execute("UPDATE app_users SET is_approved = %s WHERE id = %s", (approve, user_id))
         conn.commit()
+    _invalidate_read_caches()
 
 
 def set_user_role_in_db(db_url: str, user_id: int, new_role: str) -> None:
@@ -1093,6 +1341,7 @@ def set_user_role_in_db(db_url: str, user_id: int, new_role: str) -> None:
         with conn.cursor() as cur:
             cur.execute("UPDATE app_users SET role = %s WHERE id = %s AND username != 'admin'", (new_role, user_id))
         conn.commit()
+    _invalidate_read_caches()
 
 
 def delete_user_in_db(db_url: str, user_id: int) -> None:
@@ -1100,6 +1349,7 @@ def delete_user_in_db(db_url: str, user_id: int) -> None:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM app_users WHERE id = %s AND username != 'admin'", (user_id,))
         conn.commit()
+    _invalidate_read_caches()
 
 
 def authenticate_user_db(db_url: str, username: str, password: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -1328,7 +1578,7 @@ def render_auth_screen(db_url: str) -> bool:
         return False
 
     try:
-        init_db(db_url)
+        ensure_db_initialized(db_url)
     except Exception as exc:
         st.error(f"Supabase 연결 또는 테이블 초기화 실패: {exc}")
         return False
@@ -1449,7 +1699,84 @@ def render_sanction_section(
     has_admin_perm: bool,
 ) -> None:
     st.subheader("🚨 관리 (경고/강퇴)")
-    sub_input, sub_records, sub_extract = st.tabs(["✍️ 입력", "📁 기록", "📤 추출"])
+    sub_input, sub_records, sub_transfer, sub_extract = st.tabs(["✍️ 입력", "📁 기록", "🔁 경고양도", "📤 추출"])
+
+    with sub_transfer:
+        st.markdown("#### 🔁 경고 양도 (이관 및 이력 관리)")
+        st.caption("특정 회원의 경고/강퇴 기록을 다른 회원에게 양도하거나, 양도 내역만 기록할 수 있습니다. (KST 기준)")
+
+        user_counts: Dict[str, int] = {}
+        for s in db_sanctions:
+            u = (s.get("user") or "").strip()
+            if u:
+                user_counts[u] = user_counts.get(u, 0) + 1
+        known_users = sorted(user_counts.keys())
+
+        with st.form("warning_transfer_form", clear_on_submit=True):
+            tc1, tc2 = st.columns(2)
+            if known_users:
+                from_sel = tc1.selectbox("양도자 (기존 기록 보유자)", ["직접입력"] + known_users, key="wt_from_sel")
+                from_manual = tc1.text_input("양도자 직접입력", placeholder="예: 홍길동", key="wt_from_manual")
+                from_user_val = from_manual.strip() if from_sel == "직접입력" else from_sel
+            else:
+                from_user_val = tc1.text_input("양도자 이름", placeholder="예: 홍길동", key="wt_from_only")
+
+            to_user_val = tc2.text_input("피양도자 (받는 사람) 이름", placeholder="예: 김철수", key="wt_to_user")
+
+            tc3, tc4, tc5 = st.columns(3)
+            room_choices = ["전체"] + [r for r in room_options_with_custom if r != "직접입력"]
+            wt_room = tc3.selectbox("대상 방", room_choices, key="wt_room")
+            wt_count = int(tc4.number_input("양도 경고 수", min_value=1, max_value=20, value=1, step=1, key="wt_count"))
+            wt_week = tc5.text_input("주차", value=active_round_label or get_week_key_wed_deadline(now_kst()), key="wt_week")
+
+            wt_reason = st.text_input("양도 사유 / 메모", placeholder="예: 부계정 통합, 합의 양도 등", key="wt_reason")
+            wt_move_logs = st.checkbox("실제 경고/강퇴 기록의 작성자(user_name)도 함께 이관", value=True, key="wt_move_logs")
+
+            wt_submit = st.form_submit_button("경고 양도 실행", type="primary", use_container_width=True)
+
+        if wt_submit:
+            if not from_user_val or not to_user_val.strip():
+                st.error("양도자와 피양도자 이름을 모두 입력해 주세요.")
+            elif from_user_val == to_user_val.strip():
+                st.error("양도자와 피양도자가 같을 수 없습니다.")
+            else:
+                t_id, moved_cnt = transfer_warning_in_db(
+                    db_url=db_url,
+                    from_user=from_user_val,
+                    to_user=to_user_val.strip(),
+                    room_name=wt_room,
+                    warning_count=wt_count,
+                    reason=wt_reason,
+                    week_key=wt_week,
+                    created_by=st.session_state.get("username", ""),
+                    move_logs=wt_move_logs,
+                )
+                st.success(f"경고 양도 #{t_id} 완료 ({from_user_val} → {to_user_val.strip()}, {wt_count}건 · 실제 기록 이관 {moved_cnt}건)")
+                st.rerun()
+
+        st.divider()
+        st.markdown("##### 📜 경고 양도 이력")
+        transfer_rows = list_warning_transfers_in_db(db_url, limit=200)
+        if transfer_rows:
+            st.dataframe(transfer_rows, use_container_width=True, hide_index=True)
+            if has_admin_perm:
+                del_t_id = st.selectbox(
+                    "삭제할 양도 이력 선택 (관리자)",
+                    options=[r["id"] for r in transfer_rows],
+                    format_func=lambda tid: next(
+                        f"#{r['id']} | {r['from_user']} → {r['to_user']} ({r['warning_count']}건, {r['week_key']})"
+                        for r in transfer_rows
+                        if r["id"] == tid
+                    ),
+                    key="del_wt_select",
+                )
+                if st.button("선택한 양도 이력 삭제", key="del_wt_btn"):
+                    delete_warning_transfer_in_db(db_url, int(del_t_id))
+                    st.success(f"양도 이력 #{del_t_id}을 삭제했습니다.")
+                    st.rerun()
+        else:
+            st.info("등록된 경고 양도 이력이 없습니다.")
+
 
     with sub_extract:
         st.markdown("#### 📤 경고/강퇴 데이터 추출")
@@ -1541,7 +1868,16 @@ def render_sanction_section(
                             final_rooms.append(custom_s_room.strip())
                         room_str = ", ".join(final_rooms) if final_rooms else custom_s_room.strip()
 
-                        final_reasons = [r for r in checked_reasons if r != "직접입력"]
+                        rule_map = {lbl: lvl for lbl, lvl in ROOM_REASON_TABLES.get(
+                            "거래방2" if active_room_rule == "거래방 2호점" else ("거래방1" if active_room_rule == "거래방 1호점" else "소통방"),
+                            [],
+                        )}
+                        final_reasons = []
+                        for r in checked_reasons:
+                            if r == "직접입력":
+                                continue
+                            lvl = rule_map.get(r, "")
+                            final_reasons.append(f"{r} ({lvl})" if lvl else r)
                         if "직접입력" in checked_reasons and custom_s_reason.strip():
                             final_reasons.append(custom_s_reason.strip())
                         reason_str = ", ".join(final_reasons) if final_reasons else custom_s_reason.strip()
@@ -2305,6 +2641,41 @@ def render_admin_view(
 # ==========================================
 # 10. 메인 앱
 # ==========================================
+
+@st.cache_resource
+def _init_db_once(db_url: str) -> bool:
+    ensure_db_initialized(db_url)
+    return True
+
+
+def ensure_db_initialized(db_url: str) -> None:
+    if not db_url:
+        return
+    if st.session_state.get("_db_inited_url") == db_url:
+        return
+    _init_db_once(db_url)
+    st.session_state["_db_inited_url"] = db_url
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def get_setting_cached(db_url: str, key: str, default: str = "") -> str:
+    return get_setting(db_url, key, default)
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def get_pending_user_count_cached(db_url: str) -> int:
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM app_users WHERE COALESCE(is_approved, TRUE) = FALSE")
+            row = cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def load_logs_cached(db_url: str):
+    return load_logs_from_db(db_url)
+
+
 def main():
     st.set_page_config(page_title=APP_TITLE, layout="wide")
     db_url = get_db_url()
@@ -2312,7 +2683,7 @@ def main():
     if not render_auth_screen(db_url):
         return
 
-    init_db(db_url)
+    ensure_db_initialized(db_url)
 
     current_role = st.session_state.get("role", "staff")
     has_admin_perm = is_admin_role(current_role)
@@ -2338,7 +2709,7 @@ def main():
 
     with st.sidebar:
         st.success(f"접속 중: **{st.session_state['user_name']}** ({format_role_badge(current_role)})")
-        @st.fragment(run_every=1)
+        @st.fragment(run_every=5)
         def _sidebar_kst_clock() -> None:
             st.caption(f"🇰🇷 한국 서울(KST): **{now_kst().strftime('%Y-%m-%d %H:%M:%S')}**")
 
@@ -2373,7 +2744,7 @@ def main():
         selected_menu = st.session_state.get("selected_menu", "홈")
 
         if has_admin_perm:
-            pending_cnt = sum(1 for u in list_users_in_db(db_url) if not u.get("is_approved", True))
+            pending_cnt = get_pending_user_count_cached(db_url)
             if pending_cnt > 0:
                 st.warning(f"🔔 승인 대기: **{pending_cnt}명** (어드민 → 관리자승인)")
 
@@ -2406,7 +2777,7 @@ def main():
     if is_closed_flag:
         st.warning("🔒 현재 **수동 마감** 상태입니다. 일반 운영진의 신규 입력이 제한됩니다.")
 
-    db_sanctions, db_voicerooms = load_logs_from_db(db_url)
+    db_sanctions, db_voicerooms = load_logs_cached(db_url)
 
     if selected_menu == "홈":
         render_home_view(
