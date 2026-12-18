@@ -1632,32 +1632,8 @@ def render_auth_screen(db_url: str) -> bool:
 # ==========================================
 # 7. 홈 화면 (마감일 카운트다운 KST)
 # ==========================================
-@st.fragment(run_every=1)
-def _render_live_countdown_fragment(deadline_cfg: Dict[str, int]) -> None:
-    wd_label = WEEKDAY_LABELS.get(int(deadline_cfg.get("weekday", 2)), "수요일")
-    hr_val = int(deadline_cfg.get("hour", 22))
-    mn_val = int(deadline_cfg.get("minute", 0))
-    next_deadline = get_next_deadline_kst(weekday=deadline_cfg["weekday"], hour=hr_val, minute=mn_val)
-    cd = format_countdown_kst(next_deadline)
-
-    with st.container(border=True):
-        st.markdown(f"### ⏳ 다음 결산 마감까지 남은 시간 (매주 {wd_label} {hr_val:02d}:{mn_val:02d} KST)")
-        st.caption(
-            f"마감 목표 시각(KST): **{next_deadline.strftime('%Y-%m-%d (%a) %H:%M:%S KST')}** · "
-            f"현재 시각: **{now_kst().strftime('%Y-%m-%d %H:%M:%S KST')}** · "
-            f"*(1초 간격 실시간 갱신)*"
-        )
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("남은 일수", f"{cd['days']}일")
-        c2.metric("남은 시간", f"{cd['hours']:02d}시간")
-        c3.metric("남은 분", f"{cd['minutes']:02d}분")
-        c4.metric("남은 초", f"{cd['seconds']:02d}초")
-
-        st.progress(max(0.0, min(1.0, 1.0 - (cd["total_seconds"] / (7 * 86400)))))
-
-
 def render_home_view(
+    db_url: str,
     db_sanctions: List[Dict[str, Any]],
     db_voicerooms: List[Dict[str, Any]],
     active_round_label: str,
@@ -1670,10 +1646,8 @@ def render_home_view(
     hr_val = int(dl_cfg.get("hour", 22))
     mn_val = int(dl_cfg.get("minute", 0))
 
-    st.subheader("🏠 홈 · 마감일 카운트다운 (한국 서울 KST)")
-    _render_live_countdown_fragment(dl_cfg)
+    st.subheader("🏠 홈 · 요약 및 통과여부 (한국 서울 KST)")
 
-    st.divider()
     s1, s2, s3, s4 = st.columns(4)
     s1.metric("경고/강퇴 누적 건수", f"{len(db_sanctions)}건")
     total_vr_hrs = round(sum(float(v.get("duration_hours", 0.0)) for v in db_voicerooms), 2)
@@ -1681,10 +1655,59 @@ def render_home_view(
     s3.metric("적용 회차", active_round_label or f"자동({wd_label} {hr_val:02d}:{mn_val:02d} KST)")
     s4.metric("접수 상태", "🔒 마감됨" if is_closed_flag else "🟢 접수 중")
 
-    if has_admin_perm:
-        st.info("💡 방 목록 설정 및 커트라인/통과여부 집계는 **좌측 메뉴 → 어드민**에서 관리자 전용으로 관리할 수 있습니다.")
+    st.divider()
+    st.markdown("### 🏅 주차별 통과여부 집계")
+    cfg = get_cutline_config(db_url)
+    all_weeks = sorted(
+        {s.get("week_key", "미분류") for s in db_sanctions if s.get("week_key")}
+        | {v.get("week_key", "미분류") for v in db_voicerooms if v.get("week_key")},
+        reverse=True,
+    )
+    sel_pass_week = st.selectbox("집계 주차 선택", ["전체 누적"] + all_weeks, key="home_pass_week")
+    t_sanctions = [s for s in db_sanctions if sel_pass_week == "전체 누적" or s.get("week_key") == sel_pass_week]
+    t_voicerooms = [v for v in db_voicerooms if sel_pass_week == "전체 누적" or v.get("week_key") == sel_pass_week]
+
+    pass_rows = evaluate_pass_status(
+        sanctions=t_sanctions,
+        voicerooms=t_voicerooms,
+        sanction_safe=int(cfg["sanction_safe"]),
+        sanction_bonus_start=int(cfg["sanction_bonus_start"]),
+        sanction_bonus_step=int(cfg["sanction_bonus_step"]),
+        sanction_bonus_pts=int(cfg["sanction_bonus_pts"]),
+        sanction_penalty_pts=int(cfg["sanction_penalty_pts"]),
+        vr_safe=float(cfg["vr_safe"]),
+        vr_bonus_start=float(cfg["vr_bonus_start"]),
+        vr_bonus_step=float(cfg["vr_bonus_step"]),
+        vr_bonus_pts=int(cfg["vr_bonus_pts"]),
+        vr_penalty_pts=int(cfg["vr_penalty_pts"]),
+    )
+
+    if pass_rows:
+        st.dataframe(pass_rows, use_container_width=True, hide_index=True)
+        ts = now_kst().strftime("%Y%m%d_%H%M")
+        pc1, pc2 = st.columns(2)
+        pc1.download_button(
+            "📥 통과여부 CSV 다운로드",
+            data=rows_to_csv_bytes(pass_rows),
+            file_name=f"망고샤베트_통과여부_{sel_pass_week}_{ts}.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key="home_dl_pass_csv",
+        )
+        if HAS_OPENPYXL:
+            pc2.download_button(
+                "📥 통과여부 Excel(.xlsx) 다운로드",
+                data=sheets_to_xlsx_bytes({"통과여부": pass_rows}),
+                file_name=f"망고샤베트_통과여부_{sel_pass_week}_{ts}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="home_dl_pass_xlsx",
+            )
     else:
-        st.caption("일반 운영진 계정으로는 **홈 / 관리 / 보룸** 메뉴를 이용하실 수 있습니다.")
+        st.info("집계할 기록이 없습니다.")
+
+    if has_admin_perm:
+        st.caption("💡 방 목록 설정 및 커트라인/결산 마감 시간은 **좌측 메뉴 → 어드민**에서 관리할 수 있습니다.")
 
 
 # ==========================================
@@ -2292,12 +2315,11 @@ def render_admin_view(
         )
     )
 
-    adm_approval, adm_login, adm_settings, adm_pass = st.tabs(
+    adm_approval, adm_login, adm_settings = st.tabs(
         [
             "✅ 관리자승인",
             "🕒 로그인기록",
             "🏠 방, 커트라인 설정",
-            "🏅 통과여부",
         ]
     )
 
@@ -2586,58 +2608,6 @@ def render_admin_view(
             )
             st.rerun()
 
-    with adm_pass:
-        st.markdown("#### 🏅 주차별 통과여부 집계 (관리자 전용)")
-        cfg = get_cutline_config(db_url)
-        all_weeks = sorted(
-            {s.get("week_key", "미분류") for s in db_sanctions if s.get("week_key")}
-            | {v.get("week_key", "미분류") for v in db_voicerooms if v.get("week_key")},
-            reverse=True,
-        )
-        sel_pass_week = st.selectbox("집계 주차 선택", ["전체 누적"] + all_weeks, key="adm_pass_week")
-        t_sanctions = [s for s in db_sanctions if sel_pass_week == "전체 누적" or s.get("week_key") == sel_pass_week]
-        t_voicerooms = [v for v in db_voicerooms if sel_pass_week == "전체 누적" or v.get("week_key") == sel_pass_week]
-
-        pass_rows = evaluate_pass_status(
-            sanctions=t_sanctions,
-            voicerooms=t_voicerooms,
-            sanction_safe=int(cfg["sanction_safe"]),
-            sanction_bonus_start=int(cfg["sanction_bonus_start"]),
-            sanction_bonus_step=int(cfg["sanction_bonus_step"]),
-            sanction_bonus_pts=int(cfg["sanction_bonus_pts"]),
-            sanction_penalty_pts=int(cfg["sanction_penalty_pts"]),
-            vr_safe=float(cfg["vr_safe"]),
-            vr_bonus_start=float(cfg["vr_bonus_start"]),
-            vr_bonus_step=float(cfg["vr_bonus_step"]),
-            vr_bonus_pts=int(cfg["vr_bonus_pts"]),
-            vr_penalty_pts=int(cfg["vr_penalty_pts"]),
-        )
-
-        if pass_rows:
-            st.dataframe(pass_rows, use_container_width=True, hide_index=True)
-            ts = now_kst().strftime("%Y%m%d_%H%M")
-            pc1, pc2 = st.columns(2)
-            pc1.download_button(
-                "📥 통과여부 CSV 다운로드",
-                data=rows_to_csv_bytes(pass_rows),
-                file_name=f"망고샤베트_통과여부_{sel_pass_week}_{ts}.csv",
-                mime="text/csv",
-                use_container_width=True,
-                key="dl_pass_csv",
-            )
-            if HAS_OPENPYXL:
-                pc2.download_button(
-                    "📥 통과여부 Excel(.xlsx) 다운로드",
-                    data=sheets_to_xlsx_bytes({"통과여부": pass_rows}),
-                    file_name=f"망고샤베트_통과여부_{sel_pass_week}_{ts}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
-                    key="dl_pass_xlsx",
-                )
-        else:
-            st.info("집계할 기록이 없습니다.")
-
-
 # ==========================================
 # 10. 메인 앱
 # ==========================================
@@ -2781,6 +2751,7 @@ def main():
 
     if selected_menu == "홈":
         render_home_view(
+            db_url=db_url,
             db_sanctions=db_sanctions,
             db_voicerooms=db_voicerooms,
             active_round_label=active_round_label,
