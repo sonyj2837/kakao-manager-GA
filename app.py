@@ -1619,12 +1619,12 @@ def render_voiceroom_section(
             )
 
             if v_mode == "항목별 체크박스 입력(단건)":
-                st.caption("방을 체크박스로 선택하고 이름, 기간, 종료시간, 진행시간을 입력하세요. (기본 시간: 한국 서울 KST)")
+                st.caption("방을 체크박스로 선택하고 이름, 기간, 보이스룸 킨 시간, 진행시간을 입력하세요. (기본 시간: 한국 서울 KST)")
                 with st.form("manual_voiceroom_form", clear_on_submit=True):
                     mv1, mv2, mv3 = st.columns(3)
                     m_v_user = mv1.text_input("이름 입력", placeholder="예: 홍길동")
                     m_v_period = mv2.text_input("기간(시작일~종료일) 입력", placeholder="예: 26.12.03~26.12.09")
-                    m_v_end = mv3.text_input("종료시간 입력 (KST)", value=now_kst().strftime("%H:%M"))
+                    m_v_end = mv3.text_input("보이스룸 킨 시간 (KST)", value=now_kst().strftime("%H:%M"), placeholder="예: 21:30")
 
                     st.markdown("**방 선택 (체크박스)**")
                     v_room_cols = st.columns(min(len(room_options_with_custom), 7))
@@ -1704,7 +1704,7 @@ def render_voiceroom_section(
     with sub_records:
         st.markdown(f"#### 📁 보룸 기록 ({len(db_voicerooms)}건)")
         search_v_main = st.text_input(
-            "🔍 검색 (이름, 방, 기간, 진행시간, 작성자 등)",
+            "🔍 검색 (이름, 방, 기간, 보이스룸 킨 시간, 진행시간, 작성자 등)",
             placeholder="검색어를 입력하세요...",
             key="search_v_main",
         )
@@ -1779,7 +1779,7 @@ def render_voiceroom_section(
 
                 v4, v5, v6 = st.columns(3)
                 v_period = v4.text_input("기간", value=cur_v.get("period", ""))
-                v_end = v5.text_input("종료시간", value=cur_v.get("end_time", ""))
+                v_end = v5.text_input("보이스룸 킨 시간", value=cur_v.get("end_time", ""))
                 v_dur = v6.text_input("진행시간(HH:MM:SS)", value=cur_v.get("duration_str", ""))
 
                 if has_admin_perm:
