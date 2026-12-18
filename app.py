@@ -146,6 +146,72 @@ SAMPLE_VOICEROOM_TEXT = """*** 보룸 메모장 ***
 
 DEFAULT_ROOMS = ["거래방 1호점 (1300)", "소통방 (800)", "거래방 2호점 (200)", "피모 1호점 (1000)", "피모 2호점 (800)"]
 SANCTION_REASON_OPTIONS = ["내풀", "도배", "시비", "욕설", "규칙위반", "강퇴", "직접입력"]
+
+ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
+    "소통방": [
+        ("삭메 - 경2", "경2"),
+        ("보룸 무단 입장 - 경3", "경3"),
+        ("도배 [가벼운 정도] - 경5", "경5"),
+        ("도배 [심한 정도] - 영구강퇴", "영구강퇴"),
+        ("들낙 - 회당 경5", "경5"),
+        ("소리나는 이모티콘 - 경2", "경2"),
+        ("유해하거나 위협을 주는 미디어물 - 경5", "경5"),
+        ("유해하거나 위협을 주는 미디어물 [매우 심한] - 영구강퇴", "영구강퇴"),
+        ("구걸 - 경7", "경7"),
+        ("클랜홍보/방홍보/타홍보 - 영구강퇴", "영구강퇴"),
+        ("반말 - 경4", "경4"),
+        ("욕설 - 경2", "경2"),
+        ("잡담 - 경3", "경3"),
+        ("일베,정치,섹드립 [가벼운 정도] - 경3", "경3"),
+        ("일베,정치,섹드립 [심한 정도] - 경10", "경10"),
+        ("의미없는 투표 - 경5", "경5"),
+        ("미옾프 시간초과 - 강퇴", "강퇴"),
+        ("중복닉, 금지닉 (.) - 강퇴", "강퇴"),
+        ("거래글 - 경10", "경10"),
+    ],
+    "거래방": [
+        ("삭메 - 경2", "경2"),
+        ("보룸 무단 입장 - 경3", "경3"),
+        ("도배 [가벼운 정도] - 경5", "경5"),
+        ("도배 [심한 정도] - 영구강퇴", "영구강퇴"),
+        ("들낙 - 회당 경4", "경4"),
+        ("소리나는 이모티콘 - 경2", "경2"),
+        ("유해하거나 위협을 주는 미디어물 - 경5", "경5"),
+        ("유해하거나 위협을 주는 미디어물 [매우 심한] - 영구강퇴", "영구강퇴"),
+        ("구걸 - 경7", "경7"),
+        ("클랜홍보/방홍보/타홍보 - 영구강퇴", "영구강퇴"),
+        ("보이스룸 무단 출입 - 경3", "경3"),
+        ("반말 - 경4", "경4"),
+        ("욕설 - 경2", "경2"),
+        ("일베,정치,섹드립 [가벼운 정도] - 경3", "경3"),
+        ("일베,정치,섹드립 [심한 정도] - 영구강퇴", "영구강퇴"),
+        ("의미없는 투표 - 경5", "경5"),
+        ("폭죽 - 경3", "경3"),
+        ("미니게임 - 경3", "경3"),
+        ("미옾프 시간초과 - 강퇴", "강퇴"),
+        ("중복닉, 금지닉 (.) - 강퇴", "강퇴"),
+        ("사기 - 영구강퇴", "영구강퇴"),
+        ("회수/중개회피/중개사칭/덱사칭/갠올려치기 - 영구강퇴", "영구강퇴"),
+        ("거래쿨타임 3분 미준수 - 경2", "경2"),
+        ("가격미기재 - 경2", "경2"),
+        ("나눔받은덱 되팔이 - 영구강퇴", "영구강퇴"),
+        ("관리자 이외 중개 - 영구강퇴", "영구강퇴"),
+        ("관리자재량 - 경1~경10", "경1~경10"),
+    ],
+}
+
+
+def get_reasons_for_selected_rooms(selected_rooms: List[str]) -> List[str]:
+    joined = " ".join(selected_rooms)
+    if "거래방" in joined:
+        base = [label for label, _ in ROOM_REASON_TABLES["거래방"]]
+    elif "소통방" in joined:
+        base = [label for label, _ in ROOM_REASON_TABLES["소통방"]]
+    else:
+        base = list(SANCTION_REASON_OPTIONS)
+    if "직접입력" not in base:
+        base.append("직접입력")
+    return base
 ROLE_LABELS = {
     "MP": "MP (총괄관리자)",
     "MS": "MS (부총괄관리자)",
@@ -1332,7 +1398,7 @@ def render_sanction_section(
     has_admin_perm: bool,
 ) -> None:
     st.subheader("🚨 관리 (경고/강퇴)")
-    sub_extract, sub_input, sub_records = st.tabs(["📤 추출", "✍️ 입력", "📁 기록"])
+    sub_input, sub_records, sub_extract = st.tabs(["✍️ 입력", "📁 기록", "📤 추출"])
 
     with sub_extract:
         st.markdown("#### 📤 경고/강퇴 데이터 추출")
@@ -1377,26 +1443,31 @@ def render_sanction_section(
             )
 
             if s_mode == "항목별 체크박스 입력(단건)":
-                st.caption("방과 사유는 체크박스로 선택하고, 필요한 경우만 직접입력란을 사용하세요. (기본 시간: 한국 서울 KST)")
+                st.caption("방을 먼저 체크하면 해당 방 경고 기준표에 맞춰 사유가 자동 변경됩니다. (기본 시간: 한국 서울 KST)")
+                st.markdown("**방 선택 (체크박스)**")
+                room_cols = st.columns(min(len(room_options_with_custom), 7))
+                checked_rooms = []
+                for idx, r_opt in enumerate(room_options_with_custom):
+                    if room_cols[idx % len(room_cols)].checkbox(r_opt, key=f"s_room_chk_{idx}_{r_opt}"):
+                        checked_rooms.append(r_opt)
+
+                dynamic_reasons = get_reasons_for_selected_rooms(checked_rooms)
+                active_room_rule = "거래방 1,2호점" if "거래방" in " ".join(checked_rooms) else ("소통방" if "소통방" in " ".join(checked_rooms) else "기본")
+                st.caption(f"적용 기준표: **{active_room_rule}** · 🚨 경고 10 → 영구추방")
+
                 with st.form("manual_sanction_form", clear_on_submit=True):
                     ms1, ms2, ms3 = st.columns(3)
                     m_s_user = ms1.text_input("이름 입력", placeholder="예: 홍길동")
                     m_s_date = ms2.text_input("조치일 입력 (KST)", value=now_kst().strftime("%y.%m.%d"))
                     m_s_time = ms3.text_input("조치시간 입력 (KST)", value=now_kst().strftime("%H:%M"))
 
-                    st.markdown("**방 선택 (체크박스)**")
-                    room_cols = st.columns(min(len(room_options_with_custom), 7))
-                    checked_rooms = []
-                    for idx, r_opt in enumerate(room_options_with_custom):
-                        if room_cols[idx % len(room_cols)].checkbox(r_opt, key=f"s_room_chk_{idx}_{r_opt}"):
-                            checked_rooms.append(r_opt)
                     custom_s_room = st.text_input("방 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 5번방")
 
                     st.markdown("**사유 선택 (체크박스 - 복수 선택 가능)**")
-                    reason_cols = st.columns(len(SANCTION_REASON_OPTIONS))
+                    reason_cols = st.columns(4)
                     checked_reasons = []
-                    for idx, rsn_opt in enumerate(SANCTION_REASON_OPTIONS):
-                        if reason_cols[idx].checkbox(rsn_opt, key=f"s_rsn_chk_{rsn_opt}"):
+                    for idx, rsn_opt in enumerate(dynamic_reasons):
+                        if reason_cols[idx % 4].checkbox(rsn_opt, key=f"s_rsn_chk_{active_room_rule}_{idx}_{rsn_opt}"):
                             checked_reasons.append(rsn_opt)
                     custom_s_reason = st.text_input("사유 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 타방 홍보")
 
@@ -1573,7 +1644,7 @@ def render_voiceroom_section(
     has_admin_perm: bool,
 ) -> None:
     st.subheader("🎙️ 보룸")
-    sub_extract, sub_input, sub_records = st.tabs(["📤 추출", "✍️ 입력", "📁 기록"])
+    sub_input, sub_records, sub_extract = st.tabs(["✍️ 입력", "📁 기록", "📤 추출"])
 
     with sub_extract:
         st.markdown("#### 📤 보룸 데이터 추출")
@@ -1619,12 +1690,12 @@ def render_voiceroom_section(
             )
 
             if v_mode == "항목별 체크박스 입력(단건)":
-                st.caption("방을 체크박스로 선택하고 이름, 기간, 보이스룸 킨 시간 동안(누적/지속 시간), 진행시간을 입력하세요.")
+                st.caption("방을 체크박스로 선택하고 이름, 기간, 진행시간을 입력하세요.")
                 with st.form("manual_voiceroom_form", clear_on_submit=True):
-                    mv1, mv2, mv3 = st.columns(3)
+                    mv1, mv2 = st.columns(2)
                     m_v_user = mv1.text_input("이름 입력", placeholder="예: 홍길동")
                     m_v_period = mv2.text_input("기간(시작일~종료일) 입력", placeholder="예: 26.12.03~26.12.09")
-                    m_v_end = mv3.text_input("보이스룸 킨 시간 동안", placeholder="예: 3시간 30분 / 03:30:00")
+                    m_v_end = ""
 
                     st.markdown("**방 선택 (체크박스)**")
                     v_room_cols = st.columns(min(len(room_options_with_custom), 7))
@@ -1704,7 +1775,7 @@ def render_voiceroom_section(
     with sub_records:
         st.markdown(f"#### 📁 보룸 기록 ({len(db_voicerooms)}건)")
         search_v_main = st.text_input(
-            "🔍 검색 (이름, 방, 기간, 보이스룸 킨 시간 동안, 진행시간, 작성자 등)",
+            "🔍 검색 (이름, 방, 기간, 진행시간, 작성자 등)",
             placeholder="검색어를 입력하세요...",
             key="search_v_main",
         )
@@ -1777,10 +1848,10 @@ def render_voiceroom_section(
                 v_room = v2.text_input("방", value=cur_v.get("room", ""))
                 v_week = v3.text_input("주차", value=cur_v.get("week_key", "미분류"))
 
-                v4, v5, v6 = st.columns(3)
+                v4, v5 = st.columns(2)
                 v_period = v4.text_input("기간", value=cur_v.get("period", ""))
-                v_end = v5.text_input("보이스룸 킨 시간 동안", value=cur_v.get("end_time", ""))
-                v_dur = v6.text_input("진행시간(HH:MM:SS)", value=cur_v.get("duration_str", ""))
+                v_dur = v5.text_input("진행시간(HH:MM:SS)", value=cur_v.get("duration_str", ""))
+                v_end = cur_v.get("end_time", "")
 
                 if has_admin_perm:
                     vbc1, vbc2 = st.columns(2)
