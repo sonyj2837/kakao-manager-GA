@@ -2644,7 +2644,7 @@ def render_admin_view(
 
 @st.cache_resource
 def _init_db_once(db_url: str) -> bool:
-    ensure_db_initialized(db_url)
+    init_db(db_url)
     return True
 
 
