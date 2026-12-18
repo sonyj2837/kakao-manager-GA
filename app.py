@@ -145,6 +145,7 @@ SAMPLE_VOICEROOM_TEXT = """*** 보룸 메모장 ***
 😁 성공시 10시간당 가점 5점"""
 
 DEFAULT_ROOMS = ["거래방 1호점 (1300)", "소통방 (800)", "거래방 2호점 (200)", "피모 1호점 (1000)", "피모 2호점 (800)"]
+DEFAULT_VOICEROOM_ROOMS = ["소통방 보룸", "거래방 1호점 보룸", "거래방 2호점 보룸", "피모 보룸"]
 SANCTION_REASON_OPTIONS = ["내풀", "도배", "시비", "욕설", "규칙위반", "강퇴", "직접입력"]
 
 ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
@@ -168,8 +169,15 @@ ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
         ("미옾프 시간초과 - 강퇴", "강퇴"),
         ("중복닉, 금지닉 (.) - 강퇴", "강퇴"),
         ("거래글 - 경10", "경10"),
+        ("오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
+        ("타팀/타덱 비하 및 FA 이적설 확정 발언", "경고/조치"),
+        ("무지성 비틱", "강퇴"),
+        ("분탕", "즉시강퇴"),
+        ("사칭 (닉네임/프로필)", "경고/강퇴"),
+        ("허위사실 유포", "경고/강퇴"),
+        ("관리자 지도 불응 / 카카오 정책 위반", "조치"),
     ],
-    "거래방": [
+    "거래방1": [
         ("삭메 - 경2", "경2"),
         ("보룸 무단 입장 - 경3", "경3"),
         ("도배 [가벼운 정도] - 경5", "경5"),
@@ -197,14 +205,34 @@ ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
         ("나눔받은덱 되팔이 - 영구강퇴", "영구강퇴"),
         ("관리자 이외 중개 - 영구강퇴", "영구강퇴"),
         ("관리자재량 - 경1~경10", "경1~경10"),
+        ("오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
+        ("타인/프로필 사칭", "경고/강퇴"),
+        ("허위사실 유포", "경고/강퇴"),
+        ("갠톡 폭언/가격올려치기/회수", "제재"),
+        ("개인정보 불법 공유", "제재"),
+        ("관리자 지도 불응", "제재"),
+    ],
+    "거래방2": [
+        ("오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
+        ("사칭·중개사기 의심", "강퇴"),
+        ("욕설/비방/도배/분쟁 유발", "경고/강퇴"),
+        ("허위사실 유포", "경고/강퇴"),
+        ("고의적 피해 유발 (거래 비매너)", "제재"),
+        ("무관 홍보/도배성 게시물", "제재"),
+        ("관리자 안내 불응", "제재"),
+        ("반복 규칙 위반", "무경고강퇴"),
+        ("공지 미확인/협조 불응", "제재"),
+        ("영구추방 (경고 10)", "영구추방"),
     ],
 }
 
 
 def get_reasons_for_selected_rooms(selected_rooms: List[str]) -> List[str]:
     joined = " ".join(selected_rooms)
-    if "거래방" in joined:
-        base = [label for label, _ in ROOM_REASON_TABLES["거래방"]]
+    if "2호점" in joined:
+        base = [label for label, _ in ROOM_REASON_TABLES["거래방2"]]
+    elif "거래방" in joined or "1호점" in joined:
+        base = [label for label, _ in ROOM_REASON_TABLES["거래방1"]]
     elif "소통방" in joined:
         base = [label for label, _ in ROOM_REASON_TABLES["소통방"]]
     else:
@@ -212,6 +240,29 @@ def get_reasons_for_selected_rooms(selected_rooms: List[str]) -> List[str]:
     if "직접입력" not in base:
         base.append("직접입력")
     return base
+
+
+def get_configured_voiceroom_rooms(db_url: str) -> List[str]:
+    raw = get_setting(db_url, "voiceroom_room_list_json", "")
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list) and loaded:
+                return [str(r).strip() for r in loaded if str(r).strip()]
+        except Exception:
+            pass
+    return list(DEFAULT_VOICEROOM_ROOMS)
+
+
+def save_configured_voiceroom_rooms(db_url: str, rooms: List[str]) -> None:
+    cleaned: List[str] = []
+    for r in rooms:
+        item = r.strip()
+        if item and item != "직접입력" and item not in cleaned:
+            cleaned.append(item)
+    if not cleaned:
+        cleaned = list(DEFAULT_VOICEROOM_ROOMS)
+    set_setting(db_url, "voiceroom_room_list_json", json.dumps(cleaned, ensure_ascii=False))
 ROLE_LABELS = {
     "MP": "MP (총괄관리자)",
     "MS": "MS (부총괄관리자)",
@@ -1452,7 +1503,15 @@ def render_sanction_section(
                         checked_rooms.append(r_opt)
 
                 dynamic_reasons = get_reasons_for_selected_rooms(checked_rooms)
-                active_room_rule = "거래방 1,2호점" if "거래방" in " ".join(checked_rooms) else ("소통방" if "소통방" in " ".join(checked_rooms) else "기본")
+                joined_chk = " ".join(checked_rooms)
+                if "2호점" in joined_chk:
+                    active_room_rule = "거래방 2호점"
+                elif "거래방" in joined_chk or "1호점" in joined_chk:
+                    active_room_rule = "거래방 1호점"
+                elif "소통방" in joined_chk:
+                    active_room_rule = "소통방"
+                else:
+                    active_room_rule = "기본"
                 st.caption(f"적용 기준표: **{active_room_rule}** · 🚨 경고 10 → 영구추방")
 
                 with st.form("manual_sanction_form", clear_on_submit=True):
@@ -1639,7 +1698,7 @@ def render_sanction_section(
 def render_voiceroom_section(
     db_url: str,
     db_voicerooms: List[Dict[str, Any]],
-    room_options_with_custom: List[str],
+    vr_room_options_with_custom: List[str],
     active_round_label: str,
     is_closed_flag: bool,
     has_admin_perm: bool,
@@ -1699,9 +1758,9 @@ def render_voiceroom_section(
                     m_v_end = ""
 
                     st.markdown("**방 선택 (체크박스)**")
-                    v_room_cols = st.columns(min(len(room_options_with_custom), 7))
+                    v_room_cols = st.columns(min(len(vr_room_options_with_custom), 7))
                     v_checked_rooms = []
-                    for idx, r_opt in enumerate(room_options_with_custom):
+                    for idx, r_opt in enumerate(vr_room_options_with_custom):
                         if v_room_cols[idx % len(v_room_cols)].checkbox(r_opt, key=f"v_room_chk_{idx}_{r_opt}"):
                             v_checked_rooms.append(r_opt)
                     custom_v_room = st.text_input("방 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 보룸2")
@@ -1884,6 +1943,7 @@ def render_admin_view(
     db_sanctions: List[Dict[str, Any]],
     db_voicerooms: List[Dict[str, Any]],
     configured_rooms: List[str],
+    configured_vr_rooms: List[str],
 ) -> None:
     can_appoint_approve = is_mp_role(current_role)
     st.subheader("🛡️ 어드민 전용 센터 (관리자 전용)")
@@ -2073,6 +2133,51 @@ def render_admin_view(
             st.rerun()
 
         st.divider()
+        st.markdown("#### 🎙️ 보룸 전용 방 목록 설정 (관리자 전용)")
+        vc_add1, vc_add2 = st.columns([3, 1])
+        new_vr_room_name = vc_add1.text_input("새 보룸 방 이름 추가", placeholder="예: 소통방 보룸2", key="adm_new_vr_room")
+        if vc_add2.button("보룸 방 추가", type="primary", use_container_width=True, key="adm_add_vr_room_btn"):
+            clean_vr = new_vr_room_name.strip()
+            if not clean_vr:
+                st.warning("보룸 방 이름을 입력하세요.")
+            elif clean_vr in configured_vr_rooms:
+                st.warning(f"'{clean_vr}'은(는) 이미 등록되어 있습니다.")
+            else:
+                save_configured_voiceroom_rooms(db_url, configured_vr_rooms + [clean_vr])
+                st.success(f"'{clean_vr}' 보룸 방을 추가했습니다.")
+                st.rerun()
+
+        vr_room_editor_rows = [{"순서": i + 1, "보룸 방 이름": r, "삭제": False} for i, r in enumerate(configured_vr_rooms)]
+        edited_vr_rooms = st.data_editor(
+            vr_room_editor_rows,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["순서"],
+            column_config={
+                "보룸 방 이름": st.column_config.TextColumn("보룸 방 이름", required=True),
+                "삭제": st.column_config.CheckboxColumn("삭제", default=False),
+            },
+            key="adm_vr_rooms_editor",
+        )
+        vrb1, vrb2 = st.columns(2)
+        if vrb1.button("보룸 방 목록 저장", type="primary", use_container_width=True, key="adm_save_vr_rooms_btn"):
+            kept_vr = [
+                str(row["보룸 방 이름"]).strip()
+                for row in edited_vr_rooms
+                if not row.get("삭제") and str(row.get("보룸 방 이름", "")).strip()
+            ]
+            if not kept_vr:
+                st.error("최소 1개 이상의 보룸 방이 필요합니다.")
+            else:
+                save_configured_voiceroom_rooms(db_url, kept_vr)
+                st.success("보룸 방 목록이 저장되었습니다.")
+                st.rerun()
+        if vrb2.button("기본 보룸 방 목록으로 초기화", use_container_width=True, key="adm_reset_vr_rooms_btn"):
+            save_configured_voiceroom_rooms(db_url, DEFAULT_VOICEROOM_ROOMS)
+            st.success("기본 보룸 방 목록으로 초기화했습니다.")
+            st.rerun()
+
+        st.divider()
         st.markdown("#### 🎯 세이프 커트라인 및 가산/감점 설정 (관리자 전용)")
         cur_cfg = get_cutline_config(db_url)
         with st.form("cutline_config_form"):
@@ -2214,7 +2319,9 @@ def main():
     active_round_label = get_setting(db_url, "active_round_label", "").strip()
     is_closed_flag = get_setting(db_url, "is_submission_closed", "false") == "true"
     configured_rooms = get_configured_rooms(db_url)
+    configured_vr_rooms = get_configured_voiceroom_rooms(db_url)
     room_options_with_custom = configured_rooms + ["직접입력"]
+    vr_room_options_with_custom = configured_vr_rooms + ["직접입력"]
     deadline_cfg = get_deadline_config(db_url)
     current_kst = now_kst()
 
@@ -2323,7 +2430,7 @@ def main():
         render_voiceroom_section(
             db_url=db_url,
             db_voicerooms=db_voicerooms,
-            room_options_with_custom=room_options_with_custom,
+            vr_room_options_with_custom=vr_room_options_with_custom,
             active_round_label=active_round_label,
             is_closed_flag=is_closed_flag,
             has_admin_perm=has_admin_perm,
@@ -2338,6 +2445,7 @@ def main():
             db_sanctions=db_sanctions,
             db_voicerooms=db_voicerooms,
             configured_rooms=configured_rooms,
+            configured_vr_rooms=configured_vr_rooms,
         )
 
 
