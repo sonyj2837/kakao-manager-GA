@@ -527,6 +527,29 @@ def write_login_log(
         pass
 
 
+def delete_login_logs_bulk_in_db(db_url: str, record_ids: List[int]) -> int:
+    if not record_ids:
+        return 0
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM login_logs WHERE id = ANY(%s)", (record_ids,))
+            deleted = cur.rowcount
+        conn.commit()
+    return deleted
+
+
+def delete_users_bulk_in_db(db_url: str, user_ids: List[int]) -> int:
+    if not user_ids:
+        return 0
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM app_users WHERE id = ANY(%s) AND username != 'admin'", (user_ids,))
+            deleted = cur.rowcount
+        conn.commit()
+    _invalidate_read_caches()
+    return deleted
+
+
 def list_login_logs_in_db(db_url: str, limit: int = 200) -> List[Dict[str, Any]]:
     with get_conn(db_url) as conn:
         with conn.cursor() as cur:
@@ -1690,7 +1713,7 @@ def render_sanction_section(
                                 "raw": raw_line,
                             }
                         ]
-                        save_sanctions_to_db(db_url, single_s, st.session_state["username"], override_week=active_round_label)
+                        save_sanctions_to_db(db_url, single_s, st.session_state["user_name"], override_week=active_round_label)
                         st.success(f"'{m_s_user.strip()}' 경고/강퇴 기록 1건을 저장했습니다.")
                         st.rerun()
             else:
@@ -1717,7 +1740,7 @@ def render_sanction_section(
                         st.warning("저장할 유효한 경고/강퇴 기록이 없습니다.")
                     else:
                         cnt = save_sanctions_to_db(
-                            db_url, parsed_s, st.session_state["username"], override_week=active_round_label
+                            db_url, parsed_s, st.session_state["user_name"], override_week=active_round_label
                         )
                         st.success(f"Supabase에 경고/강퇴 {cnt}건을 저장했습니다.")
                         st.rerun()
@@ -1752,7 +1775,15 @@ def render_sanction_section(
             )
         ]
 
+        cur_nickname = (st.session_state.get("user_name") or "").strip()
+        cur_username = (st.session_state.get("username") or "").strip()
+
+        def _is_my_sanction(rec: Dict[str, Any]) -> bool:
+            author = (rec.get("created_by") or "").strip()
+            return bool(author) and author in (cur_nickname, cur_username)
+
         if filtered_s:
+            editable_s = filtered_s if has_admin_perm else [s for s in filtered_s if _is_my_sanction(s)]
             if has_admin_perm:
                 s_editor_rows = build_selectable_rows(filtered_s, include_delete=True)
                 s_disabled_cols = [k for k in s_editor_rows[0].keys() if k != "삭제"]
@@ -1777,47 +1808,48 @@ def render_sanction_section(
             else:
                 st.dataframe(build_selectable_rows(filtered_s, include_delete=False), use_container_width=True, hide_index=True)
 
-            st.markdown("##### ✏️ 단건 수정" + (" / 삭제 (관리자 전용)" if has_admin_perm else ""))
-            s_by_id = {s["id"]: s for s in filtered_s}
-            target_s_id = st.selectbox(
-                "수정할 기록 선택",
-                options=list(s_by_id.keys()),
-                format_func=lambda rid: (
-                    f"#{rid} | [{s_by_id[rid].get('week_key', '미분류')}] {s_by_id[rid]['user']} | "
-                    f"{s_by_id[rid]['date']} | {s_by_id[rid]['room']} | {s_by_id[rid]['reason']}"
-                ),
-                key="edit_s_select",
-            )
-            cur_s = s_by_id[target_s_id]
+            st.markdown("##### ✏️ 단건 수정 / 삭제 (작성자 본인" + (" 및 관리자" if has_admin_perm else "") + ")")
+            if editable_s:
+                s_by_id = {s["id"]: s for s in editable_s}
+                target_s_id = st.selectbox(
+                    "수정/삭제할 기록 선택",
+                    options=list(s_by_id.keys()),
+                    format_func=lambda rid: (
+                        f"#{rid} | [{s_by_id[rid].get('week_key', '미분류')}] {s_by_id[rid]['user']} | "
+                        f"{s_by_id[rid]['date']} | {s_by_id[rid]['room']} | {s_by_id[rid]['reason']} "
+                        f"(작성자: {s_by_id[rid].get('created_by', '')})"
+                    ),
+                    key="edit_s_select",
+                )
+                cur_s = s_by_id[target_s_id]
+                can_edit_this = has_admin_perm or _is_my_sanction(cur_s)
 
-            with st.form("edit_s_form"):
-                e1, e2, e3, e4 = st.columns(4)
-                u_week = e1.text_input("주차", value=cur_s.get("week_key", "미분류"))
-                u_cat = e2.text_input("구분", value=cur_s.get("category", "경고/강퇴"))
-                u_user = e3.text_input("사용자", value=cur_s.get("user", ""))
-                u_room = e4.text_input("방", value=cur_s.get("room", ""))
+                with st.form("edit_s_form"):
+                    e1, e2, e3, e4 = st.columns(4)
+                    u_week = e1.text_input("주차", value=cur_s.get("week_key", "미분류"))
+                    u_cat = e2.text_input("구분", value=cur_s.get("category", "경고/강퇴"))
+                    u_user = e3.text_input("대상자", value=cur_s.get("user", ""))
+                    u_room = e4.text_input("방", value=cur_s.get("room", ""))
 
-                e5, e6, e7 = st.columns(3)
-                u_date = e5.text_input("조치일", value=cur_s.get("date", ""))
-                u_time = e6.text_input("조치시간", value=cur_s.get("time", ""))
-                u_reason = e7.text_input("사유", value=cur_s.get("reason", ""))
+                    e5, e6, e7 = st.columns(3)
+                    u_date = e5.text_input("조치일", value=cur_s.get("date", ""))
+                    u_time = e6.text_input("조치시간", value=cur_s.get("time", ""))
+                    u_reason = e7.text_input("사유", value=cur_s.get("reason", ""))
 
-                if has_admin_perm:
                     bc1, bc2 = st.columns(2)
-                    save_s = bc1.form_submit_button("수정 저장", type="primary", use_container_width=True)
-                    del_s = bc2.form_submit_button("기록 삭제 (관리자)", use_container_width=True)
-                else:
-                    save_s = st.form_submit_button("수정 저장", type="primary", use_container_width=True)
-                    del_s = False
+                    save_s = bc1.form_submit_button("수정 저장", type="primary", use_container_width=True, disabled=not can_edit_this)
+                    del_s = bc2.form_submit_button("기록 삭제", use_container_width=True, disabled=not can_edit_this)
 
-            if save_s:
-                update_sanction_in_db(db_url, target_s_id, u_week, u_cat, u_user, u_date, u_time, u_room, u_reason)
-                st.success(f"경고/강퇴 #{target_s_id} 수정 완료")
-                st.rerun()
-            if del_s and has_admin_perm:
-                delete_sanction_in_db(db_url, target_s_id)
-                st.success(f"경고/강퇴 #{target_s_id} 삭제 완료")
-                st.rerun()
+                if save_s and can_edit_this:
+                    update_sanction_in_db(db_url, target_s_id, u_week, u_cat, u_user, u_date, u_time, u_room, u_reason)
+                    st.success(f"경고/강퇴 #{target_s_id} 수정 완료")
+                    st.rerun()
+                if del_s and can_edit_this:
+                    delete_sanction_in_db(db_url, target_s_id)
+                    st.success(f"경고/강퇴 #{target_s_id} 삭제 완료")
+                    st.rerun()
+            else:
+                st.info("본인이 작성한 경고/강퇴 기록만 수정하거나 삭제할 수 있습니다.")
         else:
             st.info("표시할 경고/강퇴 기록이 없습니다.")
 
@@ -1928,7 +1960,7 @@ def render_voiceroom_section(
                                 "raw": raw_line,
                             }
                         ]
-                        save_voicerooms_to_db(db_url, single_v, st.session_state["username"], override_week=active_round_label)
+                        save_voicerooms_to_db(db_url, single_v, st.session_state["user_name"], override_week=active_round_label)
                         st.success(f"'{m_v_user.strip()}' 보룸 기록 1건을 저장했습니다.")
                         st.rerun()
             else:
@@ -1955,7 +1987,7 @@ def render_voiceroom_section(
                         st.warning("저장할 유효한 보룸 기록이 없습니다.")
                     else:
                         cnt = save_voicerooms_to_db(
-                            db_url, parsed_v, st.session_state["username"], override_week=active_round_label
+                            db_url, parsed_v, st.session_state["user_name"], override_week=active_round_label
                         )
                         st.success(f"Supabase에 보룸 {cnt}건을 저장했습니다.")
                         st.rerun()
@@ -2175,21 +2207,42 @@ def render_admin_view(
                     st.rerun()
 
         st.markdown("#### 👥 등록된 회원 목록")
-        st.dataframe(
-            [
-                {
-                    "ID": u["id"],
-                    "아이디": u["username"],
-                    "닉네임": u["display_name"],
-                    "직책": format_role_badge(u["role"]),
-                    "상태": "승인됨" if u.get("is_approved", True) else "승인대기",
-                    "가입일시(KST)": u.get("created_at", ""),
-                }
-                for u in all_users
-            ],
-            use_container_width=True,
-            hide_index=True,
-        )
+        user_table_rows = [
+            {
+                "ID": u["id"],
+                "아이디": u["username"],
+                "닉네임": u["display_name"],
+                "직책": format_role_badge(u["role"]),
+                "상태": "승인됨" if u.get("is_approved", True) else "승인대기",
+                "가입일시(KST)": u.get("created_at", ""),
+            }
+            for u in all_users
+        ]
+        if can_appoint_approve and user_table_rows:
+            user_editor_rows = build_selectable_rows(user_table_rows, include_delete=True)
+            user_disabled_cols = [k for k in user_editor_rows[0].keys() if k != "삭제"]
+            edited_user_rows = st.data_editor(
+                user_editor_rows,
+                use_container_width=True,
+                hide_index=True,
+                disabled=user_disabled_cols,
+                column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
+                key="admin_users_editor",
+            )
+            selected_user_ids = [
+                int(r["ID"]) for r in edited_user_rows if r.get("삭제") and r.get("아이디") != "admin"
+            ]
+            if st.button(
+                f"선택한 회원 {len(selected_user_ids)}명 일괄 삭제",
+                type="primary",
+                disabled=len(selected_user_ids) == 0,
+                key="bulk_del_users_btn",
+            ):
+                deleted_users = delete_users_bulk_in_db(db_url, selected_user_ids)
+                st.success(f"회원 {deleted_users}명을 일괄 삭제했습니다.")
+                st.rerun()
+        else:
+            st.dataframe(user_table_rows, use_container_width=True, hide_index=True)
 
     with adm_login:
         st.markdown("#### 🕒 로그인 기록 (한국 서울 KST)")
@@ -2202,7 +2255,29 @@ def render_admin_view(
             or q_login in f"{r.get('username', '')} {r.get('display_name', '')} {r.get('event_type', '')} {r.get('detail', '')}".lower()
         ]
         if filtered_login:
-            st.dataframe(filtered_login, use_container_width=True, hide_index=True)
+            if can_appoint_approve:
+                login_editor_rows = build_selectable_rows(filtered_login, include_delete=True)
+                login_disabled_cols = [k for k in login_editor_rows[0].keys() if k != "삭제"]
+                edited_login_rows = st.data_editor(
+                    login_editor_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=login_disabled_cols,
+                    column_config={"삭제": st.column_config.CheckboxColumn("삭제", default=False)},
+                    key="admin_login_logs_editor",
+                )
+                selected_login_ids = [int(r["id"]) for r in edited_login_rows if r.get("삭제")]
+                if st.button(
+                    f"선택한 로그인 기록 {len(selected_login_ids)}건 일괄 삭제",
+                    type="primary",
+                    disabled=len(selected_login_ids) == 0,
+                    key="bulk_del_login_logs_btn",
+                ):
+                    deleted_cnt = delete_login_logs_bulk_in_db(db_url, selected_login_ids)
+                    st.success(f"로그인 기록 {deleted_cnt}건을 일괄 삭제했습니다.")
+                    st.rerun()
+            else:
+                st.dataframe(filtered_login, use_container_width=True, hide_index=True)
             st.download_button(
                 "📥 로그인 기록 CSV 다운로드",
                 data=rows_to_csv_bytes(filtered_login),
