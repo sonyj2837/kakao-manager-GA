@@ -181,26 +181,6 @@ ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
         ("23. 관리자 안내 협조 불응", "조치"),
         ("24. 관리자 지도 불응", "조치"),
         ("25. 카카오 운영정책 위반", "조치"),
-        ("삭메", "경2"),
-        ("보룸 무단 입장", "경3"),
-        ("도배 [가벼운 정도]", "경5"),
-        ("도배 [심한 정도]", "영구강퇴"),
-        ("들낙", "회당 경5"),
-        ("소리나는 이모티콘", "경2"),
-        ("유해하거나 위협을 주는 미디어물", "경5"),
-        ("유해하거나 위협을 주는 미디어물 [매우 심한]", "영구강퇴"),
-        ("구걸", "경7"),
-        ("클랜홍보/방홍보/타홍보", "영구강퇴"),
-        ("반말", "경4"),
-        ("욕설", "경2"),
-        ("잡담", "경3"),
-        ("일베,정치,섹드립 [가벼운 정도]", "경3"),
-        ("일베,정치,섹드립 [심한 정도]", "경10"),
-        ("의미없는 투표", "경5"),
-        ("미옾프 시간초과", "강퇴"),
-        ("중복닉, 금지닉 (.)", "강퇴"),
-        ("거래글", "경10"),
-        ("영구추방 (경고 10)", "영구추방"),
     ],
     "거래방1": [
         ("0. 오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
@@ -238,34 +218,6 @@ ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
         ("26. 변경 공지 미확인", "조치"),
         ("27. 관리자 안내 협조 불응", "조치"),
         ("28. 관리자 외 중개 행위", "영구강퇴"),
-        ("삭메", "경2"),
-        ("보룸 무단 입장", "경3"),
-        ("도배 [가벼운 정도]", "경5"),
-        ("도배 [심한 정도]", "영구강퇴"),
-        ("들낙", "회당 경4"),
-        ("소리나는 이모티콘", "경2"),
-        ("유해하거나 위협을 주는 미디어물", "경5"),
-        ("유해하거나 위협을 주는 미디어물 [매우 심한]", "영구강퇴"),
-        ("구걸", "경7"),
-        ("클랜홍보/방홍보/타홍보", "영구강퇴"),
-        ("보이스룸 무단 출입", "경3"),
-        ("반말", "경4"),
-        ("욕설", "경2"),
-        ("일베,정치,섹드립 [가벼운 정도]", "경3"),
-        ("일베,정치,섹드립 [심한 정도]", "영구강퇴"),
-        ("의미없는 투표", "경5"),
-        ("폭죽", "경3"),
-        ("미니게임", "경3"),
-        ("미옾프 시간초과", "강퇴"),
-        ("중복닉, 금지닉 (.)", "강퇴"),
-        ("사기", "영구강퇴"),
-        ("회수/중개회피/중개사칭/덱사칭/갠올려치기", "영구강퇴"),
-        ("거래쿨타임 3분 미준수", "경2"),
-        ("가격미기재", "경2"),
-        ("나눔받은덱 되팔이", "영구강퇴"),
-        ("관리자 이외 중개", "영구강퇴"),
-        ("관리자재량", "경1~경10"),
-        ("영구추방 (경고 10)", "영구추방"),
     ],
     "거래방2": [
         ("0. 오픈프로필 미설정 (3분 임시강퇴)", "임시강퇴"),
@@ -285,9 +237,6 @@ ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
         ("14. 운영 상황 규칙 추가/변경 미확인", "조치"),
         ("15. 변경 공지 미확인", "조치"),
         ("16. 관리자 안내 협조 불응", "조치"),
-        ("사칭·중개사기 의심", "강퇴"),
-        ("고의적 피해 유발 (거래 비매너)", "제재"),
-        ("영구추방 (경고 10)", "영구추방"),
     ],
 }
 
@@ -1383,17 +1332,19 @@ def evaluate_pass_status(
         key = (name or "").strip() or "(이름없음)"
         if key not in users_map:
             users_map[key] = {
-                "사용자": key,
+                "작성자": key,
                 "경고/강퇴 수": 0,
                 "보룸 시간(h)": 0.0,
             }
         return users_map[key]
 
     for s in sanctions:
-        ensure(s.get("user", ""))["경고/강퇴 수"] += 1
+        author = (s.get("created_by") or "").strip() or (s.get("user") or "").strip()
+        ensure(author)["경고/강퇴 수"] += 1
 
     for v in voicerooms:
-        row = ensure(v.get("user", ""))
+        author = (v.get("created_by") or "").strip() or (v.get("user") or "").strip()
+        row = ensure(author)
         row["보룸 시간(h)"] = round(row["보룸 시간(h)"] + float(v.get("duration_hours", 0.0)), 2)
 
     results: List[Dict[str, Any]] = []
@@ -1430,7 +1381,7 @@ def evaluate_pass_status(
 
         results.append(
             {
-                "사용자": u,
+                "작성자": u,
                 "종합 판정": overall,
                 "경고/강퇴 수": s_cnt,
                 "경고 통과 여부": s_pass,
@@ -1704,15 +1655,23 @@ def render_sanction_section(
                             "거래방2" if active_room_rule == "거래방 2호점" else ("거래방1" if active_room_rule == "거래방 1호점" else "소통방"),
                             [],
                         )}
+                        def _extract_warn_count(lvl_text: str) -> int:
+                            nums = [int(n) for n in re.findall(r"경(\d+)", lvl_text or "")]
+                            return max(nums) if nums else 0
+
                         final_reasons = []
+                        total_warn_cnt = 0
                         for r in checked_reasons:
                             if r == "직접입력":
                                 continue
                             lvl = rule_map.get(r, "")
+                            total_warn_cnt += _extract_warn_count(lvl)
                             final_reasons.append(f"{r} ({lvl})" if lvl else r)
                         if "직접입력" in checked_reasons and custom_s_reason.strip():
                             final_reasons.append(custom_s_reason.strip())
                         reason_str = ", ".join(final_reasons) if final_reasons else custom_s_reason.strip()
+                        if total_warn_cnt > 0:
+                            reason_str = f"{reason_str} [경고 {total_warn_cnt}회]" if reason_str else f"[경고 {total_warn_cnt}회]"
 
                         dt = parse_date_and_time(m_s_date, m_s_time)
                         wk = active_round_label or get_week_key_wed_deadline(dt)
