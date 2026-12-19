@@ -394,6 +394,10 @@ def _invalidate_read_caches() -> None:
         pass
     try:
         get_setting_cached.clear()
+        get_configured_rooms_cached.clear()
+        get_configured_voiceroom_rooms_cached.clear()
+        get_deadline_config_cached.clear()
+        get_cutline_config_cached.clear()
     except Exception:
         pass
 
@@ -410,7 +414,7 @@ def get_conn(db_url: str):
         except Exception:
             conn = None
     if conn is None:
-        conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
+        conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor, connect_timeout=5, keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
     conn.autocommit = False
     try:
         with conn.cursor() as cur:
@@ -507,18 +511,6 @@ def init_db(db_url: str) -> None:
     );
 
 
-    CREATE TABLE IF NOT EXISTS warning_transfers (
-        id SERIAL PRIMARY KEY,
-        week_key TEXT NOT NULL DEFAULT '미분류',
-        from_user TEXT NOT NULL,
-        to_user TEXT NOT NULL,
-        room_name TEXT NOT NULL DEFAULT '',
-        warning_count INTEGER NOT NULL DEFAULT 1,
-        reason TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT '완료',
-        created_by TEXT NOT NULL DEFAULT '',
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
 
     CREATE TABLE IF NOT EXISTS login_logs (
         id SERIAL PRIMARY KEY,
@@ -548,10 +540,10 @@ def init_db(db_url: str) -> None:
                 cur.execute(
                     """
                     UPDATE app_users
-                    SET password_hash = %s, role = 'MP', is_approved = TRUE
-                    WHERE username = %s
+                    SET role = 'MP', is_approved = TRUE
+                    WHERE username = %s AND (role != 'MP' OR is_approved IS NOT TRUE)
                     """,
-                    (admin_pw_hash, "admin"),
+                    ("admin",),
                 )
         conn.commit()
     _invalidate_read_caches()
@@ -1147,112 +1139,6 @@ def delete_voicerooms_bulk_in_db(db_url: str, record_ids: List[int]) -> int:
 
 
 
-def transfer_warning_in_db(
-    db_url: str,
-    from_user: str,
-    to_user: str,
-    room_name: str,
-    warning_count: int,
-    reason: str,
-    week_key: str,
-    created_by: str,
-    move_logs: bool = True,
-) -> Tuple[int, int]:
-    from_u = from_user.strip()
-    to_u = to_user.strip()
-    cnt = max(1, int(warning_count))
-    moved = 0
-    with get_conn(db_url) as conn:
-        with conn.cursor() as cur:
-            if move_logs:
-                if room_name and room_name != "전체":
-                    cur.execute(
-                        """
-                        SELECT id FROM sanction_logs
-                        WHERE user_name = %s AND room_name = %s
-                        ORDER BY id DESC
-                        LIMIT %s
-                        """,
-                        (from_u, room_name, cnt),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        SELECT id FROM sanction_logs
-                        WHERE user_name = %s
-                        ORDER BY id DESC
-                        LIMIT %s
-                        """,
-                        (from_u, cnt),
-                    )
-                rows = cur.fetchall()
-                ids = [r["id"] for r in rows]
-                if ids:
-                    cur.execute(
-                        """
-                        UPDATE sanction_logs
-                        SET user_name = %s,
-                            reason = CASE
-                                WHEN reason = '' THEN %s
-                                ELSE reason || ' [경고양도: ' || %s || '->' || %s || ']'
-                            END
-                        WHERE id = ANY(%s)
-                        """,
-                        (to_u, f"경고양도({from_u}->{to_u})", from_u, to_u, ids),
-                    )
-                    moved = cur.rowcount
-
-            cur.execute(
-                """
-                INSERT INTO warning_transfers
-                    (week_key, from_user, to_user, room_name, warning_count, reason, status, created_by)
-                VALUES (%s, %s, %s, %s, %s, %s, '완료', %s)
-                RETURNING id
-                """,
-                (
-                    week_key.strip() or "미분류",
-                    from_u,
-                    to_u,
-                    room_name.strip(),
-                    cnt,
-                    reason.strip(),
-                    created_by,
-                ),
-            )
-            transfer_id = cur.fetchone()["id"]
-        conn.commit()
-    _invalidate_read_caches()
-    return transfer_id, moved
-
-
-def list_warning_transfers_in_db(db_url: str, limit: int = 200) -> List[Dict[str, Any]]:
-    with get_conn(db_url) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, week_key, from_user, to_user, room_name, warning_count, reason, status, created_by, created_at
-                FROM warning_transfers
-                ORDER BY id DESC
-                LIMIT %s
-                """,
-                (limit,),
-            )
-            rows = []
-            for r in cur.fetchall():
-                item = dict(r)
-                item["created_at"] = to_kst_str(item.get("created_at"))
-                rows.append(item)
-            return rows
-
-
-def delete_warning_transfer_in_db(db_url: str, transfer_id: int) -> None:
-    with get_conn(db_url) as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM warning_transfers WHERE id = %s", (transfer_id,))
-        conn.commit()
-    _invalidate_read_caches()
-
-
 def clear_all_logs_in_db(db_url: str) -> None:
     with get_conn(db_url) as conn:
         with conn.cursor() as cur:
@@ -1657,7 +1543,7 @@ def render_home_view(
 
     st.divider()
     st.markdown("### 🏅 주차별 통과여부 집계")
-    cfg = get_cutline_config(db_url)
+    cfg = get_cutline_config_cached(db_url)
     all_weeks = sorted(
         {s.get("week_key", "미분류") for s in db_sanctions if s.get("week_key")}
         | {v.get("week_key", "미분류") for v in db_voicerooms if v.get("week_key")},
@@ -1722,84 +1608,7 @@ def render_sanction_section(
     has_admin_perm: bool,
 ) -> None:
     st.subheader("🚨 관리 (경고/강퇴)")
-    sub_input, sub_records, sub_transfer, sub_extract = st.tabs(["✍️ 입력", "📁 기록", "🔁 경고양도", "📤 추출"])
-
-    with sub_transfer:
-        st.markdown("#### 🔁 경고 양도 (이관 및 이력 관리)")
-        st.caption("특정 회원의 경고/강퇴 기록을 다른 회원에게 양도하거나, 양도 내역만 기록할 수 있습니다. (KST 기준)")
-
-        user_counts: Dict[str, int] = {}
-        for s in db_sanctions:
-            u = (s.get("user") or "").strip()
-            if u:
-                user_counts[u] = user_counts.get(u, 0) + 1
-        known_users = sorted(user_counts.keys())
-
-        with st.form("warning_transfer_form", clear_on_submit=True):
-            tc1, tc2 = st.columns(2)
-            if known_users:
-                from_sel = tc1.selectbox("양도자 (기존 기록 보유자)", ["직접입력"] + known_users, key="wt_from_sel")
-                from_manual = tc1.text_input("양도자 직접입력", placeholder="예: 홍길동", key="wt_from_manual")
-                from_user_val = from_manual.strip() if from_sel == "직접입력" else from_sel
-            else:
-                from_user_val = tc1.text_input("양도자 이름", placeholder="예: 홍길동", key="wt_from_only")
-
-            to_user_val = tc2.text_input("피양도자 (받는 사람) 이름", placeholder="예: 김철수", key="wt_to_user")
-
-            tc3, tc4, tc5 = st.columns(3)
-            room_choices = ["전체"] + [r for r in room_options_with_custom if r != "직접입력"]
-            wt_room = tc3.selectbox("대상 방", room_choices, key="wt_room")
-            wt_count = int(tc4.number_input("양도 경고 수", min_value=1, max_value=20, value=1, step=1, key="wt_count"))
-            wt_week = tc5.text_input("주차", value=active_round_label or get_week_key_wed_deadline(now_kst()), key="wt_week")
-
-            wt_reason = st.text_input("양도 사유 / 메모", placeholder="예: 부계정 통합, 합의 양도 등", key="wt_reason")
-            wt_move_logs = st.checkbox("실제 경고/강퇴 기록의 작성자(user_name)도 함께 이관", value=True, key="wt_move_logs")
-
-            wt_submit = st.form_submit_button("경고 양도 실행", type="primary", use_container_width=True)
-
-        if wt_submit:
-            if not from_user_val or not to_user_val.strip():
-                st.error("양도자와 피양도자 이름을 모두 입력해 주세요.")
-            elif from_user_val == to_user_val.strip():
-                st.error("양도자와 피양도자가 같을 수 없습니다.")
-            else:
-                t_id, moved_cnt = transfer_warning_in_db(
-                    db_url=db_url,
-                    from_user=from_user_val,
-                    to_user=to_user_val.strip(),
-                    room_name=wt_room,
-                    warning_count=wt_count,
-                    reason=wt_reason,
-                    week_key=wt_week,
-                    created_by=st.session_state.get("username", ""),
-                    move_logs=wt_move_logs,
-                )
-                st.success(f"경고 양도 #{t_id} 완료 ({from_user_val} → {to_user_val.strip()}, {wt_count}건 · 실제 기록 이관 {moved_cnt}건)")
-                st.rerun()
-
-        st.divider()
-        st.markdown("##### 📜 경고 양도 이력")
-        transfer_rows = list_warning_transfers_in_db(db_url, limit=200)
-        if transfer_rows:
-            st.dataframe(transfer_rows, use_container_width=True, hide_index=True)
-            if has_admin_perm:
-                del_t_id = st.selectbox(
-                    "삭제할 양도 이력 선택 (관리자)",
-                    options=[r["id"] for r in transfer_rows],
-                    format_func=lambda tid: next(
-                        f"#{r['id']} | {r['from_user']} → {r['to_user']} ({r['warning_count']}건, {r['week_key']})"
-                        for r in transfer_rows
-                        if r["id"] == tid
-                    ),
-                    key="del_wt_select",
-                )
-                if st.button("선택한 양도 이력 삭제", key="del_wt_btn"):
-                    delete_warning_transfer_in_db(db_url, int(del_t_id))
-                    st.success(f"양도 이력 #{del_t_id}을 삭제했습니다.")
-                    st.rerun()
-        else:
-            st.info("등록된 경고 양도 이력이 없습니다.")
-
+    sub_input, sub_records, sub_extract = st.tabs(["✍️ 입력", "📁 기록", "📤 추출"])
 
     with sub_extract:
         st.markdown("#### 📤 경고/강퇴 데이터 추출")
@@ -2627,6 +2436,25 @@ def ensure_db_initialized(db_url: str) -> None:
     st.session_state["_db_inited_url"] = db_url
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def get_configured_rooms_cached(db_url: str) -> List[str]:
+    return get_configured_rooms(db_url)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_configured_voiceroom_rooms_cached(db_url: str) -> List[str]:
+    return get_configured_voiceroom_rooms(db_url)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_deadline_config_cached(db_url: str) -> Dict[str, int]:
+    return get_deadline_config(db_url)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_cutline_config_cached(db_url: str) -> Dict[str, Any]:
+    return get_cutline_config(db_url)
+
 @st.cache_data(ttl=15, show_spinner=False)
 def get_setting_cached(db_url: str, key: str, default: str = "") -> str:
     return get_setting(db_url, key, default)
@@ -2657,13 +2485,13 @@ def main():
 
     current_role = st.session_state.get("role", "staff")
     has_admin_perm = is_admin_role(current_role)
-    active_round_label = get_setting(db_url, "active_round_label", "").strip()
-    is_closed_flag = get_setting(db_url, "is_submission_closed", "false") == "true"
-    configured_rooms = get_configured_rooms(db_url)
-    configured_vr_rooms = get_configured_voiceroom_rooms(db_url)
+    active_round_label = get_setting_cached(db_url, "active_round_label", "").strip()
+    is_closed_flag = get_setting_cached(db_url, "is_submission_closed", "false") == "true"
+    configured_rooms = get_configured_rooms_cached(db_url)
+    configured_vr_rooms = get_configured_voiceroom_rooms_cached(db_url)
     room_options_with_custom = configured_rooms + ["직접입력"]
     vr_room_options_with_custom = configured_vr_rooms + ["직접입력"]
-    deadline_cfg = get_deadline_config(db_url)
+    deadline_cfg = get_deadline_config_cached(db_url)
     current_kst = now_kst()
 
     nav_options = ["홈", "관리", "보룸"] + (["어드민"] if has_admin_perm else [])
@@ -2679,11 +2507,7 @@ def main():
 
     with st.sidebar:
         st.success(f"접속 중: **{st.session_state['user_name']}** ({format_role_badge(current_role)})")
-        @st.fragment(run_every=5)
-        def _sidebar_kst_clock() -> None:
-            st.caption(f"🇰🇷 한국 서울(KST): **{now_kst().strftime('%Y-%m-%d %H:%M:%S')}**")
-
-        _sidebar_kst_clock()
+        st.caption(f"🇰🇷 한국 서울(KST): **{current_kst.strftime('%Y-%m-%d %H:%M:%S')}**")
 
         if st.button("로그아웃", use_container_width=True, key="sidebar_logout_btn"):
             write_login_log(
