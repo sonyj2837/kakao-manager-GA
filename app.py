@@ -882,6 +882,25 @@ def parse_memo_text(
 # ==========================================
 # 3. DB CRUD (회원가입/승인/임명, 로그인기록, 기록 CRUD)
 # ==========================================
+
+def resolve_current_author_nickname(db_url: str) -> str:
+    username = (st.session_state.get("username") or "").strip()
+    fallback = (st.session_state.get("user_name") or "").strip()
+    if not db_url or not username:
+        return fallback
+    try:
+        with get_conn(db_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT display_name FROM app_users WHERE username = %s", (username,))
+                row = cur.fetchone()
+                if row and (row.get("display_name") or "").strip():
+                    nick = row["display_name"].strip()
+                    st.session_state["user_name"] = nick
+                    return nick
+    except Exception:
+        pass
+    return fallback
+
 def save_sanctions_to_db(db_url: str, sanctions: List[Dict[str, str]], created_by: str, override_week: str = "") -> int:
     inserted = 0
     with get_conn(db_url) as conn:
@@ -980,6 +999,37 @@ def load_logs_from_db(db_url: str) -> Tuple[List[Dict[str, Any]], List[Dict[str,
                 item = dict(r)
                 item["created_at"] = to_kst_str(item.get("created_at"))
                 voicerooms.append(item)
+
+            cur.execute("SELECT username, display_name FROM app_users")
+            user_map = {}
+            nick_to_user_map = {}
+            for ur in cur.fetchall():
+                uname = (ur.get("username") or "").strip()
+                dname = (ur.get("display_name") or "").strip()
+                if uname:
+                    user_map[uname.lower()] = dname or uname
+                if dname:
+                    nick_to_user_map[dname.lower()] = dname
+
+            def _normalize_author(raw_author: str) -> str:
+                a = (raw_author or "").strip()
+                if not a:
+                    return ""
+                low = a.lower()
+                if low in user_map:
+                    return user_map[low]
+                if low in nick_to_user_map:
+                    return nick_to_user_map[low]
+                return a
+
+            for item in sanctions:
+                norm_a = _normalize_author(item.get("created_by", ""))
+                if norm_a:
+                    item["created_by"] = norm_a
+            for item in voicerooms:
+                norm_a = _normalize_author(item.get("created_by", ""))
+                if norm_a:
+                    item["created_by"] = norm_a
     return sanctions, voicerooms
 
 
@@ -1568,6 +1618,44 @@ def render_home_view(
     else:
         st.info("집계할 기록이 없습니다.")
 
+    st.divider()
+    st.markdown("### 🗂️ 최근 기록 요약 (작성자 기준)")
+    ht1, ht2 = st.tabs(["경고/강퇴 기록", "보룸 기록"])
+    with ht1:
+        if t_sanctions:
+            home_s_rows = [
+                {
+                    "주차": s.get("week_key", "미분류"),
+                    "작성자": s.get("created_by", ""),
+                    "대상자": s.get("user", ""),
+                    "조치일": s.get("date", ""),
+                    "조치시간": s.get("time", ""),
+                    "방": s.get("room", ""),
+                    "사유": s.get("reason", ""),
+                }
+                for s in t_sanctions[:50]
+            ]
+            st.dataframe(home_s_rows, use_container_width=True, hide_index=True)
+        else:
+            st.info("표시할 경고/강퇴 기록이 없습니다.")
+    with ht2:
+        if t_voicerooms:
+            home_v_rows = [
+                {
+                    "주차": v.get("week_key", "미분류"),
+                    "작성자": v.get("created_by", ""),
+                    "대상자": v.get("user", ""),
+                    "방": v.get("room", ""),
+                    "기간": v.get("period", ""),
+                    "진행시간": v.get("duration_str", ""),
+                    "시간(h)": v.get("duration_hours", 0.0),
+                }
+                for v in t_voicerooms[:50]
+            ]
+            st.dataframe(home_v_rows, use_container_width=True, hide_index=True)
+        else:
+            st.info("표시할 보룸 기록이 없습니다.")
+
     if has_admin_perm:
         st.caption("💡 방 목록 설정 및 커트라인/결산 마감 시간은 **좌측 메뉴 → 어드민**에서 관리할 수 있습니다.")
 
@@ -1714,7 +1802,7 @@ def render_sanction_section(
                                 "raw": raw_line,
                             }
                         ]
-                        save_sanctions_to_db(db_url, single_s, st.session_state["user_name"], override_week=active_round_label)
+                        save_sanctions_to_db(db_url, single_s, resolve_current_author_nickname(db_url), override_week=active_round_label)
                         st.success(f"'{m_s_user.strip()}' 경고/강퇴 기록 1건을 저장했습니다.")
                         st.rerun()
             else:
@@ -1741,7 +1829,7 @@ def render_sanction_section(
                         st.warning("저장할 유효한 경고/강퇴 기록이 없습니다.")
                     else:
                         cnt = save_sanctions_to_db(
-                            db_url, parsed_s, st.session_state["user_name"], override_week=active_round_label
+                            db_url, parsed_s, resolve_current_author_nickname(db_url), override_week=active_round_label
                         )
                         st.success(f"Supabase에 경고/강퇴 {cnt}건을 저장했습니다.")
                         st.rerun()
@@ -1776,7 +1864,7 @@ def render_sanction_section(
             )
         ]
 
-        cur_nickname = (st.session_state.get("user_name") or "").strip()
+        cur_nickname = resolve_current_author_nickname(db_url)
         cur_username = (st.session_state.get("username") or "").strip()
 
         def _is_my_sanction(rec: Dict[str, Any]) -> bool:
@@ -1961,7 +2049,7 @@ def render_voiceroom_section(
                                 "raw": raw_line,
                             }
                         ]
-                        save_voicerooms_to_db(db_url, single_v, st.session_state["user_name"], override_week=active_round_label)
+                        save_voicerooms_to_db(db_url, single_v, resolve_current_author_nickname(db_url), override_week=active_round_label)
                         st.success(f"'{m_v_user.strip()}' 보룸 기록 1건을 저장했습니다.")
                         st.rerun()
             else:
@@ -1988,7 +2076,7 @@ def render_voiceroom_section(
                         st.warning("저장할 유효한 보룸 기록이 없습니다.")
                     else:
                         cnt = save_voicerooms_to_db(
-                            db_url, parsed_v, st.session_state["user_name"], override_week=active_round_label
+                            db_url, parsed_v, resolve_current_author_nickname(db_url), override_week=active_round_label
                         )
                         st.success(f"Supabase에 보룸 {cnt}건을 저장했습니다.")
                         st.rerun()
@@ -2518,6 +2606,9 @@ def main():
 
     ensure_db_initialized(db_url)
 
+    resolved_nick = resolve_current_author_nickname(db_url)
+    if resolved_nick:
+        st.session_state["user_name"] = resolved_nick
     current_role = st.session_state.get("role", "staff")
     has_admin_perm = is_admin_role(current_role)
     active_round_label = get_setting_cached(db_url, "active_round_label", "").strip()
