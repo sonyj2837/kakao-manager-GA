@@ -146,7 +146,7 @@ SAMPLE_VOICEROOM_TEXT = """*** 보룸 메모장 ***
 
 DEFAULT_ROOMS = ["거래방 1호점 (1300)", "소통방 (800)", "거래방 2호점 (200)", "피모 1호점 (1000)", "피모 2호점 (800)"]
 DEFAULT_VOICEROOM_ROOMS = ["소통방 보룸", "거래방 1호점 보룸", "거래방 2호점 보룸", "피모 보룸"]
-SANCTION_REASON_OPTIONS = ["내풀", "도배", "시비", "욕설", "규칙위반", "강퇴", "직접입력"]
+SANCTION_REASON_OPTIONS = ["내풀", "도배", "시비", "욕설", "규칙위반", "강퇴", "관리자 재량", "직접입력"]
 
 ROOM_REASON_TABLES: Dict[str, List[Tuple[str, str]]] = {
     "소통방": [
@@ -250,6 +250,8 @@ def get_reasons_for_selected_rooms(selected_rooms: List[str]) -> List[str]:
         base = [label for label, _ in ROOM_REASON_TABLES["소통방"]]
     else:
         base = list(SANCTION_REASON_OPTIONS)
+    if "관리자 재량" not in base:
+        base.append("관리자 재량")
     if "직접입력" not in base:
         base.append("직접입력")
     return base
@@ -1656,10 +1658,9 @@ def render_sanction_section(
                     custom_s_room = st.text_input("방 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 5번방")
 
                     st.markdown("**사유 선택 (체크박스 - 복수 선택 가능)**")
-                    reason_cols = st.columns(4)
                     checked_reasons = []
                     for idx, rsn_opt in enumerate(dynamic_reasons):
-                        if reason_cols[idx % 4].checkbox(rsn_opt, key=f"s_rsn_chk_{active_room_rule}_{idx}_{rsn_opt}"):
+                        if st.checkbox(rsn_opt, key=f"s_rsn_chk_{active_room_rule}_{idx}_{rsn_opt}"):
                             checked_reasons.append(rsn_opt)
                     custom_s_reason = st.text_input("사유 직접입력 ('직접입력' 체크 시 작성)", placeholder="예: 타방 홍보")
 
