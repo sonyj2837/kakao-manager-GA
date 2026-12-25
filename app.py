@@ -1261,6 +1261,96 @@ def delete_user_in_db(db_url: str, user_id: int) -> None:
         conn.commit()
     _invalidate_read_caches()
 
+def update_user_credentials_in_db(
+    db_url: str,
+    target_username: str,
+    new_username: Optional[str] = None,
+    new_password: Optional[str] = None,
+    new_password_confirm: Optional[str] = None,
+    current_password: Optional[str] = None,
+    is_mp_override: bool = False,
+) -> Tuple[bool, str, str]:
+    """
+    계정의 아이디/비밀번호를 변경합니다.
+    반환값: (성공여부, 메시지, 최종_아이디)
+    """
+    clean_target = (target_username or "").strip()
+    clean_new_user = (new_username or "").strip()
+    if not clean_new_user:
+        clean_new_user = clean_target
+
+    if clean_new_user != clean_target:
+        if clean_target == "admin":
+            return False, "기본 최고관리자('admin') 계정의 아이디는 변경할 수 없습니다.", clean_target
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{3,20}", clean_new_user):
+            return False, "새 아이디는 영문·숫자·밑줄(_) 조합 3~20자로 입력하세요.", clean_target
+
+    changing_pw = bool(new_password)
+    if changing_pw:
+        if len(new_password) < 4:
+            return False, "새 비밀번호는 4자 이상으로 설정하세요.", clean_target
+        if new_password != new_password_confirm:
+            return False, "새 비밀번호 확인이 일치하지 않습니다.", clean_target
+
+    if clean_new_user == clean_target and not changing_pw:
+        return False, "변경할 아이디 또는 새 비밀번호를 입력해 주세요.", clean_target
+
+    with get_conn(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, username, password_hash, display_name, role FROM app_users WHERE username = %s",
+                (clean_target,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, "해당 계정을 찾을 수 없습니다.", clean_target
+
+            if not is_mp_override:
+                if not current_password or not verify_password(current_password, row["password_hash"]):
+                    return False, "현재 비밀번호가 일치하지 않습니다.", clean_target
+
+            if clean_new_user != clean_target:
+                cur.execute(
+                    "SELECT id FROM app_users WHERE username = %s AND id != %s",
+                    (clean_new_user, row["id"]),
+                )
+                if cur.fetchone():
+                    return False, f"'{clean_new_user}'은(는) 이미 사용 중인 아이디입니다.", clean_target
+
+            if changing_pw and clean_new_user != clean_target:
+                cur.execute(
+                    "UPDATE app_users SET username = %s, password_hash = %s WHERE id = %s",
+                    (clean_new_user, hash_password(new_password), row["id"]),
+                )
+            elif changing_pw:
+                cur.execute(
+                    "UPDATE app_users SET password_hash = %s WHERE id = %s",
+                    (hash_password(new_password), row["id"]),
+                )
+            else:
+                cur.execute(
+                    "UPDATE app_users SET username = %s WHERE id = %s",
+                    (clean_new_user, row["id"]),
+                )
+        conn.commit()
+
+    _invalidate_read_caches()
+    detail_parts = []
+    if clean_new_user != clean_target:
+        detail_parts.append(f"아이디: {clean_target} -> {clean_new_user}")
+    if changing_pw:
+        detail_parts.append("비밀번호 변경")
+    write_login_log(
+        db_url,
+        clean_new_user,
+        row.get("display_name", ""),
+        row.get("role", ""),
+        "계정정보 변경",
+        f"{'총괄관리자 변경' if is_mp_override else '본인 변경'} ({', '.join(detail_parts)})",
+    )
+    return True, "계정 정보가 변경되었습니다.", clean_new_user
+
+
 
 def authenticate_user_db(db_url: str, username: str, password: str) -> Tuple[Optional[Dict[str, Any]], str]:
     clean_u = username.strip()
@@ -2295,6 +2385,63 @@ def render_admin_view(
                     st.success(f"직책이 {format_role_badge(target_role)}(으)로 변경되었습니다.")
                     st.rerun()
 
+
+        st.divider()
+        st.markdown("#### 🔐 회원 아이디 / 비밀번호 변경 (총괄관리자 MP 전용)")
+        if all_users:
+            with st.container(border=True):
+                with st.form("mp_change_cred_form", clear_on_submit=True):
+                    cred_target_user = st.selectbox(
+                        "변경할 계정 선택",
+                        options=[u["username"] for u in all_users],
+                        format_func=lambda un: next(
+                            f"{u['display_name']} ({u['username']}) — {format_role_badge(u['role'])}"
+                            for u in all_users
+                            if u["username"] == un
+                        ),
+                        disabled=not can_appoint_approve,
+                        key="mp_cred_target_select",
+                    )
+                    cc1, cc2 = st.columns(2)
+                    mp_new_username = cc1.text_input(
+                        "새 아이디 (비워두면 유지, admin은 변경 불가)",
+                        placeholder="예: new_id",
+                        disabled=not can_appoint_approve,
+                    )
+                    mp_new_pw = cc2.text_input(
+                        "새 비밀번호 (비워두면 유지, 4자 이상)",
+                        type="password",
+                        disabled=not can_appoint_approve,
+                    )
+                    mp_new_pw_cf = st.text_input(
+                        "새 비밀번호 확인",
+                        type="password",
+                        disabled=not can_appoint_approve,
+                    )
+                    mp_cred_submit = st.form_submit_button(
+                        "선택 계정 아이디/비밀번호 변경",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=not can_appoint_approve,
+                    )
+
+                if mp_cred_submit and can_appoint_approve:
+                    ok, msg, updated_un = update_user_credentials_in_db(
+                        db_url=db_url,
+                        target_username=cred_target_user,
+                        new_username=mp_new_username,
+                        new_password=mp_new_pw,
+                        new_password_confirm=mp_new_pw_cf,
+                        is_mp_override=True,
+                    )
+                    if ok:
+                        if cred_target_user == st.session_state.get("username"):
+                            st.session_state["username"] = updated_un
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
         st.markdown("#### 👥 등록된 회원 목록")
         user_table_rows = [
             {
@@ -2647,6 +2794,36 @@ def main():
             for key in ("authenticated", "username", "user_name", "role", "selected_menu"):
                 st.session_state.pop(key, None)
             st.rerun()
+        with st.expander("🔐 내 아이디 / 비밀번호 변경"):
+            my_cur_username = st.session_state.get("username", "")
+            with st.form("self_change_cred_form", clear_on_submit=True):
+                self_cur_pw = st.text_input("현재 비밀번호 (필수)", type="password")
+                self_new_username = st.text_input(
+                    "새 아이디 (비워두면 유지)",
+                    value=my_cur_username,
+                    disabled=(my_cur_username == "admin"),
+                )
+                self_new_pw = st.text_input("새 비밀번호 (비워두면 유지)", type="password")
+                self_new_pw_cf = st.text_input("새 비밀번호 확인", type="password")
+                self_submit = st.form_submit_button("내 계정 변경", type="primary", use_container_width=True)
+
+            if self_submit:
+                ok, msg, updated_un = update_user_credentials_in_db(
+                    db_url=db_url,
+                    target_username=my_cur_username,
+                    new_username=self_new_username,
+                    new_password=self_new_pw,
+                    new_password_confirm=self_new_pw_cf,
+                    current_password=self_cur_pw,
+                    is_mp_override=False,
+                )
+                if ok:
+                    st.session_state["username"] = updated_un
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
 
         st.divider()
         st.markdown("**메뉴**")
